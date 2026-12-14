@@ -1,0 +1,76 @@
+[package]
+name = "tabula"
+version = "0.1.0"
+edition = "2021"
+description = "A fast native database client for SQL, NoSQL and analytics engines"
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow"] }
+egui = "0.29"
+egui_extras = { version = "0.29", default-features = false, features = ["svg"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+postgres = "0.19"
+postgres-native-tls = "0.5"
+native-tls = "0.2"
+mysql = { version = "25", default-features = false, features = ["minimal-rust", "native-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rfd = "0.15"
+# HTTP engines (ClickHouse, Elasticsearch, InfluxDB, libSQL, D1, Snowflake, BigQuery, AWS).
+ureq = { version = "2", default-features = false, features = ["json", "native-tls", "gzip"] }
+# AWS Signature V4 (Athena, DynamoDB) and Google service-account tokens (BigQuery).
+hmac = "0.12"
+sha2 = "0.10"
+rsa = { version = "0.9", default-features = false, features = ["std", "pem", "sha2"] }
+base64 = "0.22"
+# Engines with large native clients are optional; all are on by default.
+duckdb = { version = "1", features = ["bundled"], optional = true }
+tiberius = { version = "0.12", default-features = false, features = ["tds73", "native-tls", "winauth"], optional = true }
+russh = { version = "0.66", default-features = false, features = ["ring", "flate2", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"], optional = true }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time"], optional = true }
+tokio-util = { version = "0.7", features = ["compat"], optional = true }
+scylla = { version = "1", optional = true }
+mongodb = { version = "3", features = ["sync"], optional = true }
+redis = { version = "0.32", default-features = false, features = ["tls-native-tls"], optional = true }
+
+[features]
+default = ["ssh", "duckdb", "sqlserver", "cassandra", "mongodb", "redis"]
+ssh = ["dep:russh", "dep:tokio", "tokio/sync", "tokio/io-util", "tokio/macros"]
+duckdb = ["dep:duckdb"]
+sqlserver = ["dep:tiberius", "dep:tokio", "dep:tokio-util"]
+cassandra = ["dep:scylla", "dep:tokio"]
+mongodb = ["dep:mongodb"]
+redis = ["dep:redis"]
+
+[[bin]]
+name = "tabula"
+path = "src/main.rs"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+opt-level = 3
+
+[profile.dev]
+opt-level = 1
+
+# Dependencies (notably the bundled DuckDB C++ sources) build without debug info: with it,
+# a debug build of DuckDB alone takes several gigabytes on disk.
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+# Passwords and tokens live in the OS credential store, not in the JSON file.
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

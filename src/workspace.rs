@@ -1,0 +1,905 @@
+// One open connection: its worker session, the table list, its tabs, and the bookkeeping
+// that routes worker replies back to the tab that asked.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::db::Cell;
+use crate::driver::{
+    first_keyword, ConnConfig, Driver, Job, Outcome, PageQuery, RelKind, ResultSet, Session, TableInfo, TableRef,
+};
+use crate::grid::{Edits, GridState};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    Data,
+    Structure,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum TabKind {
+    Table { schema: String, name: String, rel: RelKind },
+    Query,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FilterOp {
+    Contains,
+    Equals,
+    NotEquals,
+    Greater,
+    Less,
+    Like,
+    IsNull,
+    NotNull,
+}
+
+impl FilterOp {
+    pub const ALL: [FilterOp; 8] = [
+        FilterOp::Contains,
+        FilterOp::Equals,
+        FilterOp::NotEquals,
+        FilterOp::Greater,
+        FilterOp::Less,
+        FilterOp::Like,
+        FilterOp::IsNull,
+        FilterOp::NotNull,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            FilterOp::Contains => "contains",
+            FilterOp::Equals => "=",
+            FilterOp::NotEquals => "≠",
+            FilterOp::Greater => ">",
+            FilterOp::Less => "<",
+            FilterOp::Like => "LIKE",
+            FilterOp::IsNull => "IS NULL",
+            FilterOp::NotNull => "IS NOT NULL",
+        }
+    }
+    pub fn needs_value(self) -> bool {
+        !matches!(self, FilterOp::IsNull | FilterOp::NotNull)
+    }
+}
+
+pub struct Filter {
+    /// 0 = any column, otherwise column index + 1.
+    pub column: usize,
+    pub op: FilterOp,
+    pub value: String,
+    pub applied: Option<String>,
+}
+
+impl Default for Filter {
+    fn default() -> Self {
+        Filter { column: 0, op: FilterOp::Contains, value: String::new(), applied: None }
+    }
+}
+
+pub struct Tab {
+    pub id: u64,
+    pub title: String,
+    pub kind: TabKind,
+    pub view: View,
+    // table tabs
+    pub info: Option<TableInfo>,
+    pub page: Option<ResultSet>,
+    pub total: Option<u64>,
+    pub offset: usize,
+    pub sort: Option<(String, bool)>,
+    pub filter: Filter,
+    pub edits: Edits,
+    pub grid: GridState,
+    pub loading: bool,
+    pub error: Option<String>,
+    // query tabs
+    pub sql: String,
+    pub cursor: (usize, usize),
+    pub results: Vec<ResultSet>,
+    pub shown: usize,
+    pub messages: Vec<(bool, String)>,
+    pub running: bool,
+    pub show_messages: bool,
+    pub result_grid: GridState,
+    pub result_sort: Option<(usize, bool)>,
+}
+
+impl Tab {
+    fn new(id: u64, title: String, kind: TabKind) -> Tab {
+        Tab {
+            id,
+            title,
+            kind,
+            view: View::Data,
+            info: None,
+            page: None,
+            total: None,
+            offset: 0,
+            sort: None,
+            filter: Filter::default(),
+            edits: Edits::default(),
+            grid: GridState::default(),
+            loading: false,
+            error: None,
+            sql: String::new(),
+            cursor: (0, 0),
+            results: Vec::new(),
+            shown: 0,
+            messages: Vec::new(),
+            running: false,
+            show_messages: false,
+            result_grid: GridState::default(),
+            result_sort: None,
+        }
+    }
+
+    pub fn is_query(&self) -> bool {
+        self.kind == TabKind::Query
+    }
+
+    pub fn table(&self) -> Option<(&str, &str, RelKind)> {
+        match &self.kind {
+            TabKind::Table { schema, name, rel } => Some((schema, name, *rel)),
+            TabKind::Query => None,
+        }
+    }
+}
+
+pub enum ConnState {
+    Connecting,
+    Ready,
+    Failed(String),
+}
+
+enum Target {
+    Connect,
+    Tables,
+    Info(u64),
+    Page(u64),
+    Script(u64),
+    Apply(u64),
+}
+
+pub struct Workspace {
+    pub cfg: ConnConfig,
+    session: Session,
+    pub state: ConnState,
+    pub version: String,
+    pub tables: Vec<TableRef>,
+    pub tables_loading: bool,
+    pub collapsed: HashSet<String>,
+    pub filter: String,
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+    pending: HashMap<u64, Target>,
+    next_tab: u64,
+    pub page_size: usize,
+    pub last_status: Option<String>,
+}
+
+impl Workspace {
+    pub fn open(cfg: ConnConfig, ctx: &egui::Context, page_size: usize) -> Workspace {
+        let session = Session::start(cfg.clone(), ctx.clone());
+        let mut ws = Workspace {
+            cfg,
+            session,
+            state: ConnState::Connecting,
+            version: String::new(),
+            tables: Vec::new(),
+            tables_loading: true,
+            collapsed: HashSet::new(),
+            filter: String::new(),
+            tabs: Vec::new(),
+            active: 0,
+            pending: HashMap::new(),
+            next_tab: 1,
+            page_size,
+            last_status: None,
+        };
+        ws.submit(Job::Connect, Target::Connect);
+        ws.submit(Job::Tables, Target::Tables);
+        ws
+    }
+
+    pub fn driver(&self) -> Driver {
+        self.cfg.driver
+    }
+
+    pub fn busy(&self) -> bool {
+        self.session.in_flight > 0
+    }
+
+    fn submit(&mut self, job: Job, target: Target) {
+        let t = self.session.send(job);
+        self.pending.insert(t, target);
+    }
+
+    pub fn reconnect(&mut self, ctx: &egui::Context) {
+        self.session = Session::start(self.cfg.clone(), ctx.clone());
+        self.pending.clear();
+        self.state = ConnState::Connecting;
+        self.tables_loading = true;
+        self.submit(Job::Connect, Target::Connect);
+        self.submit(Job::Tables, Target::Tables);
+        for t in &mut self.tabs {
+            t.loading = false;
+            t.running = false;
+        }
+    }
+
+    pub fn refresh_tables(&mut self) {
+        self.tables_loading = true;
+        self.submit(Job::Tables, Target::Tables);
+    }
+
+    pub fn tab(&self, id: u64) -> Option<&Tab> {
+        self.tabs.iter().find(|t| t.id == id)
+    }
+
+    fn tab_mut(&mut self, id: u64) -> Option<&mut Tab> {
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    pub fn active_tab(&self) -> Option<&Tab> {
+        self.tabs.get(self.active)
+    }
+
+    pub fn schemas(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for t in &self.tables {
+            if !out.contains(&t.schema) {
+                out.push(t.schema.clone());
+            }
+        }
+        out
+    }
+
+    pub fn open_table(&mut self, t: &TableRef, view: View) {
+        if let Some(i) = self.tabs.iter().position(
+            |x| matches!(&x.kind, TabKind::Table { schema, name, .. } if *schema == t.schema && *name == t.name),
+        ) {
+            self.active = i;
+            self.tabs[i].view = view;
+            return;
+        }
+        let id = self.next_tab;
+        self.next_tab += 1;
+        let mut tab = Tab::new(
+            id,
+            t.name.clone(),
+            TabKind::Table { schema: t.schema.clone(), name: t.name.clone(), rel: t.kind },
+        );
+        tab.view = view;
+        tab.loading = true;
+        self.tabs.push(tab);
+        self.active = self.tabs.len() - 1;
+        // Structure first: the page query orders by the primary key once it is known.
+        self.submit(Job::Info { schema: t.schema.clone(), table: t.name.clone() }, Target::Info(id));
+    }
+
+    pub fn new_query(&mut self, sql: &str) {
+        let id = self.next_tab;
+        self.next_tab += 1;
+        let n = self.tabs.iter().filter(|t| t.is_query()).count() + 1;
+        let mut tab = Tab::new(id, format!("Query {}", n), TabKind::Query);
+        tab.sql = sql.to_string();
+        let len = tab.sql.chars().count();
+        tab.cursor = (len, len);
+        self.tabs.push(tab);
+        self.active = self.tabs.len() - 1;
+    }
+
+    pub fn close_tab(&mut self, i: usize) {
+        if i < self.tabs.len() {
+            let id = self.tabs[i].id;
+            self.tabs.remove(i);
+            self.pending.retain(|_, t| !matches!(t, Target::Info(x) | Target::Page(x) | Target::Script(x) | Target::Apply(x) if *x == id));
+            if self.active >= self.tabs.len() {
+                self.active = self.tabs.len().saturating_sub(1);
+            } else if self.active > i {
+                self.active -= 1;
+            }
+        }
+    }
+
+    /// Reload a table tab: structure then the current page.
+    pub fn reload(&mut self, id: u64) {
+        let Some(tab) = self.tab_mut(id) else { return };
+        let Some((schema, name, _)) = tab.table() else { return };
+        let job = Job::Info { schema: schema.to_string(), table: name.to_string() };
+        tab.loading = true;
+        tab.error = None;
+        self.submit(job, Target::Info(id));
+    }
+
+    pub fn load_page(&mut self, id: u64) {
+        let page_size = self.page_size;
+        let Some(tab) = self.tab_mut(id) else { return };
+        let Some(q) = page_query(tab, page_size) else { return };
+        tab.loading = true;
+        tab.error = None;
+        self.submit(Job::Page(q), Target::Page(id));
+    }
+
+    /// Build and apply the WHERE clause from the filter bar.
+    pub fn apply_filter(&mut self, id: u64) {
+        let driver = self.driver();
+        if let Some(tab) = self.tab_mut(id) {
+            let cols = table_columns(tab);
+            tab.filter.applied = filter_sql(driver, &cols, &tab.filter);
+            tab.offset = 0;
+        }
+        self.load_page(id);
+    }
+
+    pub fn clear_filter(&mut self, id: u64) {
+        if let Some(tab) = self.tab_mut(id) {
+            tab.filter = Filter::default();
+            tab.offset = 0;
+        }
+        self.load_page(id);
+    }
+
+    pub fn sort_by(&mut self, id: u64, col: usize) {
+        if let Some(tab) = self.tab_mut(id) {
+            let name = tab.page.as_ref().and_then(|p| p.columns.get(col)).cloned();
+            if let Some(name) = name {
+                tab.sort = match &tab.sort {
+                    Some((c, true)) if *c == name => Some((name, false)),
+                    Some((c, false)) if *c == name => None,
+                    _ => Some((name, true)),
+                };
+                tab.offset = 0;
+            }
+        }
+        self.load_page(id);
+    }
+
+    pub fn go_page(&mut self, id: u64, delta: i64) {
+        let size = self.page_size as i64;
+        if let Some(tab) = self.tab_mut(id) {
+            let max = tab.total.map(|t| t as i64).unwrap_or(i64::MAX);
+            let next = (tab.offset as i64 + delta * size).max(0);
+            if next >= max && delta > 0 {
+                return;
+            }
+            tab.offset = next as usize;
+        }
+        self.load_page(id);
+    }
+
+    /// The statements that write a tab's pending edits.
+    pub fn commit_statements(&self, id: u64) -> Result<Vec<String>, String> {
+        let tab = self.tab(id).ok_or("Tab closed")?;
+        let (schema, name, rel) = tab.table().ok_or("Not a table")?;
+        if rel == RelKind::View {
+            return Err("Views are read-only.".into());
+        }
+        let page = tab.page.as_ref().ok_or("Nothing loaded")?;
+        let pk = tab.info.as_ref().map(|i| i.pk_columns()).unwrap_or_default();
+        build_commit(self.driver(), schema, name, page, &pk, &tab.edits)
+    }
+
+    pub fn apply(&mut self, id: u64, statements: Vec<String>) {
+        if let Some(tab) = self.tab_mut(id) {
+            tab.loading = true;
+        }
+        self.submit(Job::Apply { statements }, Target::Apply(id));
+    }
+
+    /// The statements a Run would execute: the selection, the statement under the cursor,
+    /// or (when `all`) every statement in the editor.
+    pub fn statements_to_run(&self, id: u64, all: bool) -> Vec<String> {
+        let Some(tab) = self.tab(id) else { return Vec::new() };
+        let (a, b) = tab.cursor;
+        let (lo, hi) = (a.min(b), a.max(b));
+        if !all && hi > lo {
+            let sel: String = tab.sql.chars().skip(lo).take(hi - lo).collect();
+            return self.driver().statements(&sel).into_iter().map(|s| s.2).collect();
+        }
+        let stmts = self.driver().statements(&tab.sql);
+        if all {
+            return stmts.into_iter().map(|s| s.2).collect();
+        }
+        // The statement that contains the cursor, else the last one before it.
+        let pick = stmts
+            .iter()
+            .find(|s| lo >= s.0 && lo <= s.1)
+            .or_else(|| stmts.iter().rev().find(|s| s.1 <= lo))
+            .or_else(|| stmts.first());
+        pick.map(|s| vec![s.2.clone()]).unwrap_or_default()
+    }
+
+    pub fn run_script(&mut self, id: u64, statements: Vec<String>) {
+        if let Some(tab) = self.tab_mut(id) {
+            tab.running = true;
+            tab.messages.clear();
+        }
+        self.submit(Job::Script { statements }, Target::Script(id));
+    }
+
+    /// Route finished jobs to their tabs. Returns a status line when something finished.
+    pub fn poll(&mut self) -> Option<String> {
+        let mut status = None;
+        for reply in self.session.poll() {
+            let Some(target) = self.pending.remove(&reply.ticket) else { continue };
+            match (target, reply.outcome) {
+                (Target::Connect, Outcome::Connected { version }) => {
+                    self.state = ConnState::Ready;
+                    self.version = version;
+                    status = Some(format!("Connected to {}", self.cfg.name));
+                }
+                (Target::Connect, Outcome::Failed(e)) => {
+                    self.state = ConnState::Failed(e);
+                    self.tables_loading = false;
+                }
+                (Target::Tables, Outcome::Tables(t)) => {
+                    self.tables = t;
+                    self.tables_loading = false;
+                }
+                (Target::Tables, Outcome::Failed(e)) => {
+                    self.tables_loading = false;
+                    if !matches!(self.state, ConnState::Failed(_)) {
+                        status = Some(format!("Could not list tables: {}", e));
+                    }
+                }
+                (Target::Info(id), Outcome::Info(info)) => {
+                    if let Some(tab) = self.tab_mut(id) {
+                        // Default order: primary key, so pages are stable.
+                        if tab.sort.is_none() {
+                            if let Some(pk) = info.pk_columns().first() {
+                                tab.sort = Some((pk.clone(), true));
+                            }
+                        }
+                        tab.info = Some(info);
+                    }
+                    self.load_page(id);
+                }
+                (Target::Info(id), Outcome::Failed(e)) => {
+                    if let Some(tab) = self.tab_mut(id) {
+                        tab.error = Some(e);
+                        tab.loading = false;
+                    }
+                }
+                (Target::Page(id), Outcome::Page { rows, total }) => {
+                    if let Some(tab) = self.tab_mut(id) {
+                        status = Some(format!("{} · {} rows · {:.1} ms", tab.title, rows.rows.len(), rows.elapsed_ms));
+                        tab.page = Some(rows);
+                        tab.total = total;
+                        tab.loading = false;
+                        tab.edits.clear();
+                        tab.grid.editing = None;
+                    }
+                }
+                (Target::Page(id), Outcome::Failed(e)) => {
+                    if let Some(tab) = self.tab_mut(id) {
+                        tab.error = Some(e);
+                        tab.loading = false;
+                    }
+                }
+                (Target::Script(id), Outcome::Script { results, error }) => {
+                    let mut wrote = false;
+                    let driver = self.cfg.driver;
+                    if let Some(tab) = self.tab_mut(id) {
+                        tab.running = false;
+                        tab.messages.clear();
+                        for rs in &results {
+                            let head = one_line(&rs.sql, 80);
+                            if rs.has_rows() {
+                                tab.messages.push((
+                                    true,
+                                    format!("{} — {} rows · {:.1} ms", head, rs.rows.len(), rs.elapsed_ms),
+                                ));
+                            } else {
+                                if !driver.reads_only(&rs.sql) {
+                                    wrote = true;
+                                }
+                                tab.messages.push((
+                                    true,
+                                    format!(
+                                        "{} — {} rows affected · {:.1} ms",
+                                        head,
+                                        rs.affected.unwrap_or(0),
+                                        rs.elapsed_ms
+                                    ),
+                                ));
+                            }
+                        }
+                        let ok = results.len();
+                        if let Some(e) = &error {
+                            tab.messages.push((false, e.clone()));
+                        }
+                        let with_rows: Vec<ResultSet> = results.into_iter().filter(|r| r.has_rows()).collect();
+                        tab.shown = with_rows.len().saturating_sub(1);
+                        tab.result_sort = None;
+                        tab.result_grid = GridState::default();
+                        tab.show_messages = with_rows.is_empty() || error.is_some();
+                        tab.results = with_rows;
+                        status = Some(match &error {
+                            Some(_) => format!("Query failed after {} statement(s)", ok),
+                            None => format!("Query OK · {} statement(s)", ok),
+                        });
+                    }
+                    if wrote {
+                        self.refresh_tables();
+                    }
+                }
+                (Target::Script(id), Outcome::Failed(e)) => {
+                    if let Some(tab) = self.tab_mut(id) {
+                        tab.running = false;
+                        tab.messages = vec![(false, e)];
+                        tab.show_messages = true;
+                    }
+                }
+                (Target::Apply(id), Outcome::Applied { affected }) => {
+                    status = Some(format!("Changes committed · {} rows affected", affected));
+                    if let Some(tab) = self.tab_mut(id) {
+                        tab.edits.clear();
+                    }
+                    self.load_page(id);
+                }
+                (Target::Apply(id), Outcome::Failed(e)) => {
+                    if let Some(tab) = self.tab_mut(id) {
+                        tab.loading = false;
+                        tab.error = Some(format!("Commit failed, nothing was changed.\n{}", e));
+                    }
+                    status = Some("Commit failed".into());
+                }
+
+                _ => {}
+            }
+        }
+        if status.is_some() {
+            self.last_status = status.clone();
+        }
+        status
+    }
+}
+
+fn one_line(s: &str, max: usize) -> String {
+    let flat: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > max {
+        format!("{}…", flat.chars().take(max).collect::<String>())
+    } else {
+        flat
+    }
+}
+
+/// Column names for the filter bar: from the structure, else from the loaded page.
+pub fn table_columns(tab: &Tab) -> Vec<String> {
+    if let Some(info) = &tab.info {
+        if !info.columns.is_empty() {
+            return info.columns.iter().map(|c| c.name.clone()).collect();
+        }
+    }
+    tab.page.as_ref().map(|p| p.columns.clone()).unwrap_or_default()
+}
+
+pub fn page_query(tab: &Tab, page_size: usize) -> Option<PageQuery> {
+    let (schema, name, _) = tab.table()?;
+    Some(PageQuery {
+        schema: schema.to_string(),
+        table: name.to_string(),
+        filter: tab.filter.applied.clone(),
+        order: tab.sort.clone(),
+        limit: page_size,
+        offset: tab.offset,
+    })
+}
+
+pub fn filter_sql(driver: Driver, cols: &[String], f: &Filter) -> Option<String> {
+    let v = f.value.trim();
+    if f.op.needs_value() && v.is_empty() {
+        return None;
+    }
+    let lit = driver.quote_str(v);
+    let one = |col: &str| -> String {
+        let q = driver.quote_ident(col);
+        match f.op {
+            FilterOp::Contains => {
+                format!("LOWER({}) LIKE LOWER({})", driver.as_text(&q), driver.quote_str(&format!("%{}%", v)))
+            }
+            FilterOp::Equals => format!("{} = {}", q, lit),
+            FilterOp::NotEquals => format!("{} <> {}", q, lit),
+            FilterOp::Greater => format!("{} > {}", q, lit),
+            FilterOp::Less => format!("{} < {}", q, lit),
+            FilterOp::Like => format!("{} LIKE {}", driver.as_text(&q), lit),
+            FilterOp::IsNull => format!("{} IS NULL", q),
+            FilterOp::NotNull => format!("{} IS NOT NULL", q),
+        }
+    };
+    if f.column == 0 {
+        if cols.is_empty() {
+            return None;
+        }
+        // "Any column": text comparisons only, joined with OR.
+        let any = |col: &str| -> String {
+            let t = driver.as_text(&driver.quote_ident(col));
+            match f.op {
+                FilterOp::Equals => format!("{} = {}", t, lit),
+                FilterOp::NotEquals => format!("{} <> {}", t, lit),
+                FilterOp::Like => format!("{} LIKE {}", t, lit),
+                FilterOp::IsNull | FilterOp::NotNull => one(col),
+                _ => format!("LOWER({}) LIKE LOWER({})", t, driver.quote_str(&format!("%{}%", v))),
+            }
+        };
+        let parts: Vec<String> = cols.iter().map(|c| any(c)).collect();
+        Some(format!("({})", parts.join(" OR ")))
+    } else {
+        cols.get(f.column - 1).map(|c| one(c))
+    }
+}
+
+pub fn build_commit(
+    driver: Driver,
+    schema: &str,
+    table: &str,
+    page: &ResultSet,
+    pk: &[String],
+    edits: &Edits,
+) -> Result<Vec<String>, String> {
+    let target = driver.qualified(schema, table);
+    let mut out = Vec::new();
+    let touches_existing = !edits.changed.is_empty() || !edits.deleted.is_empty();
+    let pk_idx: Vec<usize> = pk.iter().filter_map(|c| page.col(c)).collect();
+    if touches_existing && (pk.is_empty() || pk_idx.len() != pk.len()) {
+        return Err("This table has no primary key, so rows cannot be updated or deleted safely. \
+                    Use the SQL editor instead."
+            .into());
+    }
+    let where_for = |r: usize| -> String {
+        pk_idx
+            .iter()
+            .map(|&i| format!("{} = {}", driver.quote_ident(&page.columns[i]), driver.literal(&page.rows[r][i])))
+            .collect::<Vec<_>>()
+            .join(" AND ")
+    };
+    for r in &edits.deleted {
+        out.push(format!("DELETE FROM {} WHERE {}", target, where_for(*r)));
+    }
+    let mut by_row: std::collections::BTreeMap<usize, Vec<(usize, &Cell)>> = Default::default();
+    for ((r, c), v) in &edits.changed {
+        if !edits.deleted.contains(r) {
+            by_row.entry(*r).or_default().push((*c, v));
+        }
+    }
+    for (r, sets) in by_row {
+        let assigns: Vec<String> = sets
+            .iter()
+            .map(|(c, v)| format!("{} = {}", driver.quote_ident(&page.columns[*c]), driver.literal(v)))
+            .collect();
+        out.push(format!("UPDATE {} SET {} WHERE {}", target, assigns.join(", "), where_for(r)));
+    }
+    for row in &edits.inserted {
+        let mut names = Vec::new();
+        let mut values = Vec::new();
+        for (c, v) in row.iter().enumerate() {
+            if let Some(v) = v {
+                names.push(driver.quote_ident(&page.columns[c]));
+                values.push(driver.literal(v));
+            }
+        }
+        if names.is_empty() {
+            out.push(driver.insert_defaults(&target));
+        } else {
+            out.push(format!("INSERT INTO {} ({}) VALUES ({})", target, names.join(", "), values.join(", ")));
+        }
+    }
+    Ok(out)
+}
+
+/// True for statements that change schema objects (so the table list should refresh).
+#[allow(dead_code)]
+pub fn is_ddl(sql: &str) -> bool {
+    matches!(first_keyword(sql).as_str(), "CREATE" | "DROP" | "ALTER" | "RENAME" | "TRUNCATE")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page() -> ResultSet {
+        ResultSet {
+            columns: vec!["id".into(), "name".into()],
+            rows: vec![vec![Cell::Int(1), Cell::Text("a".into())], vec![Cell::Int(2), Cell::Text("b".into())]],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn commit_builds_delete_update_insert() {
+        let mut e = Edits::default();
+        e.deleted.insert(1);
+        e.changed.insert((0, 1), Cell::Text("it's".into()));
+        e.changed.insert((1, 1), Cell::Text("ignored".into()));
+        e.inserted.push(vec![None, Some(Cell::Text("new".into()))]);
+        let s = build_commit(Driver::Postgres, "public", "t", &page(), &["id".into()], &e).unwrap();
+        assert_eq!(
+            s,
+            vec![
+                "DELETE FROM \"public\".\"t\" WHERE \"id\" = 2",
+                "UPDATE \"public\".\"t\" SET \"name\" = 'it''s' WHERE \"id\" = 1",
+                "INSERT INTO \"public\".\"t\" (\"name\") VALUES ('new')",
+            ]
+        );
+    }
+
+    #[test]
+    fn commit_refuses_updates_without_primary_key() {
+        let mut e = Edits::default();
+        e.changed.insert((0, 1), Cell::Null);
+        assert!(build_commit(Driver::Sqlite, "main", "t", &page(), &[], &e).is_err());
+        let mut ins = Edits::default();
+        ins.inserted.push(vec![None, None]);
+        assert_eq!(
+            build_commit(Driver::MySql, "db", "t", &page(), &[], &ins).unwrap(),
+            vec!["INSERT INTO `db`.`t` () VALUES ()"]
+        );
+    }
+
+    #[test]
+    fn filters() {
+        let cols = vec!["id".to_string(), "name".to_string()];
+        let f = Filter { column: 2, op: FilterOp::Equals, value: "x'y".into(), applied: None };
+        assert_eq!(filter_sql(Driver::Postgres, &cols, &f).unwrap(), "\"name\" = 'x''y'");
+        let f = Filter { column: 0, op: FilterOp::Contains, value: "ab".into(), applied: None };
+        assert_eq!(
+            filter_sql(Driver::MySql, &cols, &f).unwrap(),
+            "(LOWER(CAST(`id` AS CHAR)) LIKE LOWER('%ab%') OR LOWER(CAST(`name` AS CHAR)) LIKE LOWER('%ab%'))"
+        );
+        let f = Filter { column: 1, op: FilterOp::IsNull, value: String::new(), applied: None };
+        assert_eq!(filter_sql(Driver::Sqlite, &cols, &f).unwrap(), "\"id\" IS NULL");
+        let f = Filter { column: 1, op: FilterOp::Equals, value: " ".into(), applied: None };
+        assert!(filter_sql(Driver::Sqlite, &cols, &f).is_none());
+    }
+
+    #[test]
+    fn page_query_shape() {
+        let mut t = Tab::new(
+            1,
+            "t".into(),
+            TabKind::Table { schema: "main".into(), name: "users".into(), rel: RelKind::Table },
+        );
+        t.sort = Some(("id".into(), false));
+        t.offset = 300;
+        let (sel, count) = Driver::Sqlite.page_sql(&page_query(&t, 300).unwrap());
+        assert_eq!(sel, "SELECT * FROM \"users\" ORDER BY \"id\" DESC LIMIT 300 OFFSET 300");
+        assert_eq!(count, "SELECT COUNT(*) FROM \"users\"");
+    }
+}
+
+#[cfg(test)]
+mod flow_tests {
+    use super::*;
+    use crate::driver::SslPref;
+
+    #[track_caller]
+    fn wait(ws: &mut Workspace, done: impl Fn(&Workspace) -> bool) {
+        for _ in 0..500 {
+            ws.poll();
+            if done(ws) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("timed out");
+    }
+
+    #[test]
+    fn open_edit_commit_reload_against_sqlite() {
+        let path = std::env::temp_dir().join(format!("tabula-flow-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        crate::store::build_sample(&path).unwrap();
+        // Free user 2 from foreign keys so it can be deleted.
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("DELETE FROM order_items; DELETE FROM orders; DELETE FROM sessions;")
+            .unwrap();
+        let cfg = ConnConfig {
+            id: 1,
+            name: "flow".into(),
+            driver: Driver::Sqlite,
+            host: String::new(),
+            port: 0,
+            user: String::new(),
+            password: String::new(),
+            database: String::new(),
+            path: path.to_string_lossy().to_string(),
+            ssl: SslPref::Disable,
+            tag: String::new(),
+            safe_mode: false,
+            params: Default::default(),
+            ssh: None,
+        };
+        let mut ws = Workspace::open(cfg, &egui::Context::default(), 50);
+        wait(&mut ws, |w| matches!(w.state, ConnState::Ready) && !w.tables_loading);
+        let users = ws.tables.iter().find(|t| t.name == "users").cloned().unwrap();
+        ws.open_table(&users, View::Data);
+        let id = ws.tabs[0].id;
+        wait(&mut ws, |w| w.tab(id).map(|t| t.page.is_some() && !t.loading).unwrap_or(false));
+        {
+            let tab = ws.tab(id).unwrap();
+            assert_eq!(tab.page.as_ref().unwrap().rows.len(), 50);
+            assert_eq!(tab.total, Some(248));
+            assert_eq!(tab.sort, Some(("id".into(), true)), "pages default to primary-key order");
+        }
+
+        // Edit row 0's name, delete row 1, insert a row; commit in one transaction.
+        {
+            let tab = ws.tabs.iter_mut().find(|t| t.id == id).unwrap();
+            tab.edits.changed.insert((0, 1), Cell::Text("renamed".into()));
+            tab.edits.deleted.insert(1);
+            let mut row = vec![None; 6];
+            row[1] = Some(Cell::Text("new person".into()));
+            row[2] = Some(Cell::Text("new@example.com".into()));
+            row[3] = Some(Cell::Text("viewer".into()));
+            tab.edits.inserted.push(row);
+        }
+        let stmts = ws.commit_statements(id).unwrap();
+        assert_eq!(stmts.len(), 3);
+        ws.apply(id, stmts);
+        wait(&mut ws, |w| w.tab(id).map(|t| !t.loading).unwrap_or(false));
+        if let Some(e) = &ws.tab(id).unwrap().error {
+            panic!("commit error: {}", e);
+        }
+        assert_eq!(ws.tab(id).unwrap().total, Some(248), "one deleted, one inserted");
+        let page = ws.tab(id).unwrap().page.clone().unwrap();
+        assert_eq!(page.rows[0][1], Cell::Text("renamed".into()));
+        assert_ne!(page.rows[1][0], Cell::Int(2), "row 2 was deleted");
+
+        // Filter + paging.
+        {
+            let tab = ws.tabs.iter_mut().find(|t| t.id == id).unwrap();
+            tab.filter.column = 4; // role
+            tab.filter.op = FilterOp::Equals;
+            tab.filter.value = "viewer".into();
+        }
+        ws.apply_filter(id);
+        wait(&mut ws, |w| w.tab(id).map(|t| !t.loading).unwrap_or(false));
+        let tab = ws.tab(id).unwrap();
+        assert!(tab.page.as_ref().unwrap().rows.iter().all(|r| r[3] == Cell::Text("viewer".into())));
+
+        // Script with an error stops and reports it.
+        ws.new_query("SELECT COUNT(*) FROM users; SELECT nope FROM users; SELECT 1;");
+        let q = ws.tabs.last().unwrap().id;
+        let stmts = ws.statements_to_run(q, true);
+        assert_eq!(stmts.len(), 3);
+        ws.run_script(q, stmts);
+        wait(&mut ws, |w| w.tab(q).map(|t| !t.running).unwrap_or(false));
+        let qt = ws.tab(q).unwrap();
+        assert_eq!(qt.results.len(), 1);
+        assert!(qt.messages.last().map(|m| !m.0 && m.1.contains("nope")).unwrap_or(false));
+
+        drop(ws);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cursor_picks_the_statement_under_it() {
+        let cfg = ConnConfig {
+            id: 1,
+            name: "x".into(),
+            driver: Driver::Sqlite,
+            host: String::new(),
+            port: 0,
+            user: String::new(),
+            password: String::new(),
+            database: String::new(),
+            path: String::new(),
+            ssl: SslPref::Disable,
+            tag: String::new(),
+            safe_mode: false,
+            params: Default::default(),
+            ssh: None,
+        };
+        let mut ws = Workspace::open(cfg, &egui::Context::default(), 50);
+        ws.new_query("select 1;\nselect 2;\nselect 3");
+        let id = ws.tabs[0].id;
+        ws.tabs[0].cursor = (12, 12);
+        assert_eq!(ws.statements_to_run(id, false), vec!["select 2"]);
+        ws.tabs[0].cursor = (0, 8);
+        assert_eq!(ws.statements_to_run(id, false), vec!["select 1"]);
+        ws.tabs[0].cursor = (29, 29);
+        assert_eq!(ws.statements_to_run(id, false), vec!["select 3"]);
+    }
+}

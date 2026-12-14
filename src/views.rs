@@ -1,0 +1,1055 @@
+// The views inside the content card: the welcome page, a table (data and structure) and the
+// query editor with its results.
+
+use super::*;
+
+/// The bar at the top of the card when there are no tabs: a breadcrumb.
+pub(crate) fn crumb_bar(ui: &mut egui::Ui, pal: &Palette, parts: &[&str]) {
+    let r = egui::Frame::none()
+        .inner_margin(egui::Margin { left: 20.0, right: 14.0, top: 0.0, bottom: 0.0 })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.set_height(TAB_BAR_H);
+            let full = egui::Rect::from_min_size(
+                ui.max_rect().min - egui::vec2(20.0, 0.0),
+                egui::vec2(ui.available_width() + 32.0, TAB_BAR_H),
+            );
+            title_drag(ui, full, "drag-crumb");
+            ui.horizontal_centered(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    window_buttons(ui, pal);
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        for (i, part) in parts.iter().enumerate() {
+                            if i > 0 {
+                                ui.label(RichText::new("/").size(13.5).color(pal.faint));
+                            }
+                            let last = i + 1 == parts.len();
+                            ui.label(RichText::new(*part).size(13.5).color(if last { pal.text } else { pal.dim }));
+                        }
+                    });
+                });
+            });
+        })
+        .response
+        .rect;
+    ui.painter().hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0_f32, pal.border));
+}
+
+pub(crate) const TAB_BAR_H: f32 = 48.0;
+
+/// The bar at the top of the card: where you are, then the open tabs.
+pub(crate) fn tab_bar(ui: &mut egui::Ui, pal: &Palette, ws: &mut Workspace, cmds: &mut Vec<Cmd>) {
+    let mut activate = None;
+    let bar = egui::Frame::none().inner_margin(egui::Margin { left: 20.0, right: 12.0, top: 0.0, bottom: 0.0 }).show(
+        ui,
+        |ui| {
+            ui.set_width(ui.available_width());
+            ui.set_height(TAB_BAR_H);
+            let full = egui::Rect::from_min_size(
+                ui.max_rect().min - egui::vec2(20.0, 0.0),
+                egui::vec2(ui.available_width() + 32.0, TAB_BAR_H),
+            );
+            title_drag(ui, full, "drag-tabs");
+            ui.horizontal_centered(|ui| {
+                ui.label(RichText::new(&ws.cfg.name).size(13.5).color(pal.dim));
+                ui.label(RichText::new("/").size(13.5).color(pal.faint));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    window_buttons(ui, pal);
+                    ui.add_space(8.0);
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        egui::ScrollArea::horizontal().id_salt("tabs").auto_shrink([false, true]).show(ui, |ui| {
+                            ui.horizontal_centered(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                for (i, tab) in ws.tabs.iter().enumerate() {
+                                    let active = i == ws.active;
+                                    let dirty = !tab.edits.is_empty();
+                                    let glyph = match &tab.kind {
+                                        TabKind::Query => "›_",
+                                        TabKind::Table { rel: RelKind::View, .. } => "◫",
+                                        TabKind::Table { .. } => "▦",
+                                    };
+                                    let font = egui::FontId::proportional(13.0);
+                                    let text_w = ui.fonts(|f| {
+                                        f.layout_no_wrap(tab.title.clone(), font.clone(), pal.text).size().x
+                                    });
+                                    let w = (text_w + 64.0 + if dirty { 10.0 } else { 0.0 }).clamp(84.0, 240.0);
+                                    // A new tab grows in from a narrow, faded start.
+                                    let grow = motion::ease_out(
+                                        motion::since_shown(ui.ctx(), egui::Id::new(("tab", tab.id))) / motion::SLOW,
+                                    );
+                                    let w = w * (0.55 + 0.45 * grow);
+                                    let (rect, r) = ui.allocate_exact_size(egui::vec2(w, 30.0), egui::Sense::click());
+                                    ui.set_opacity(grow);
+                                    let on = motion::toggle(ui.ctx(), r.id, active, motion::MEDIUM);
+                                    let hot = motion::hover(ui, &r);
+                                    ui.painter().rect_filled(rect, 8.0, pal.hover.gamma_multiply(hot * (1.0 - on)));
+                                    ui.painter().rect_filled(rect, 8.0, pal.active.gamma_multiply(on));
+                                    // Accent underline that widens from the centre on activation.
+                                    if on > 0.0 {
+                                        let half = (rect.width() / 2.0 - 12.0) * on;
+                                        ui.painter().hline(
+                                            (rect.center().x - half)..=(rect.center().x + half),
+                                            rect.bottom() + 3.0,
+                                            Stroke::new(2.0_f32, pal.accent.gamma_multiply(on)),
+                                        );
+                                    }
+                                    ui.painter().text(
+                                        egui::pos2(rect.left() + 12.0, rect.center().y),
+                                        Align2::LEFT_CENTER,
+                                        glyph,
+                                        egui::FontId::monospace(11.0),
+                                        motion::mix(pal.faint, pal.accent, on),
+                                    );
+                                    let clip = egui::Rect::from_min_max(
+                                        rect.min,
+                                        egui::pos2(rect.right() - 26.0, rect.bottom()),
+                                    );
+                                    let title = ui.painter().with_clip_rect(clip).text(
+                                        egui::pos2(rect.left() + 32.0, rect.center().y),
+                                        Align2::LEFT_CENTER,
+                                        &tab.title,
+                                        font,
+                                        motion::mix(motion::mix(pal.dim, pal.text, hot), pal.text, on),
+                                    );
+                                    if dirty {
+                                        ui.painter().circle_filled(
+                                            egui::pos2(title.right() + 7.0, rect.center().y),
+                                            3.0,
+                                            pal.amber,
+                                        );
+                                    }
+                                    let close = egui::Rect::from_center_size(
+                                        egui::pos2(rect.right() - 14.0, rect.center().y),
+                                        egui::vec2(18.0, 18.0),
+                                    );
+                                    let cr = ui.interact(close, ui.id().with(("close", tab.id)), egui::Sense::click());
+                                    ui.painter().rect_filled(
+                                        close,
+                                        5.0,
+                                        pal.border_hi.gamma_multiply(motion::hover(ui, &cr)),
+                                    );
+                                    let show_x = hot.max(on).max(motion::hover(ui, &cr));
+                                    if show_x > 0.0 {
+                                        ui.painter().text(
+                                            close.center(),
+                                            Align2::CENTER_CENTER,
+                                            "×",
+                                            egui::FontId::proportional(14.0),
+                                            pal.dim.gamma_multiply(show_x),
+                                        );
+                                    }
+                                    if cr.clicked() || r.middle_clicked() {
+                                        cmds.push(Cmd::CloseTab(i));
+                                    } else if r.clicked() {
+                                        activate = Some(i);
+                                    }
+                                }
+                                ui.set_opacity(1.0);
+                                ui.add_space(2.0);
+                                if small_icon(ui, pal, "+").on_hover_text("New SQL query (Ctrl+T)").clicked() {
+                                    cmds.push(Cmd::NewQuery(String::new()));
+                                }
+                            });
+                        });
+                    });
+                });
+            });
+        },
+    );
+    let r = bar.response.rect;
+    ui.painter().hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0_f32, pal.border));
+    if let Some(i) = activate {
+        ws.active = i;
+    }
+}
+
+// --- views ------------------------------------------------------------------------------
+
+pub(crate) fn welcome(ui: &mut egui::Ui, pal: &Palette, recent: &[ConnConfig], count: usize, cmds: &mut Vec<Cmd>) {
+    egui::Frame::none().inner_margin(egui::Margin { left: PAGE_X, right: PAGE_X, top: 22.0, bottom: 16.0 }).show(
+        ui,
+        |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Connections").font(theme::semibold(24.0)).color(pal.text));
+                if count > 0 {
+                    ui.add_space(2.0);
+                    count_badge(ui, pal, &count.to_string());
+                }
+            });
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("Your saved databases: relational, analytics, NoSQL and embedded engines alike.")
+                    .size(13.5)
+                    .color(pal.dim),
+            );
+            ui.add_space(18.0);
+            ui.horizontal(|ui| {
+                if accent_button(ui, pal, "+ New connection").on_hover_text("Ctrl+N").clicked() {
+                    cmds.push(Cmd::NewConnection);
+                }
+                if soft_button(ui, pal, "Import from URL…").on_hover_text("Ctrl+Shift+N").clicked() {
+                    cmds.push(Cmd::ImportUrl);
+                }
+                if soft_button(ui, pal, "Open SQLite file…").on_hover_text("Ctrl+O").clicked() {
+                    cmds.push(Cmd::OpenFile);
+                }
+                if link_button(ui, pal, "Open sample database").clicked() {
+                    cmds.push(Cmd::OpenSample);
+                }
+            });
+            ui.add_space(18.0);
+
+            if recent.is_empty() {
+                ui.add_space(60.0);
+                ui.vertical_centered(|ui| {
+                    logo(ui, pal, 56.0);
+                    ui.add_space(14.0);
+                    ui.label(RichText::new("Tabula").font(theme::brand(28.0)).color(pal.text));
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("No connections yet. Create one, or open a SQLite file.").color(pal.dim));
+                });
+                return;
+            }
+
+            // Saved connections as a table, in the same grid language as the data view.
+            let widths = [0.30, 0.16, 0.30, 0.24];
+            let heads = [("Aa", "Name"), ("◉", "Type"), ("⌂", "Host / file"), ("#", "Tag")];
+            let full = ui.available_width();
+            let row_h = 44.0;
+            let line = Stroke::new(1.0_f32, pal.border);
+            let (hdr, _) = ui.allocate_exact_size(egui::vec2(full, 40.0), egui::Sense::hover());
+            let p = ui.painter();
+            p.hline(hdr.x_range(), hdr.top() + 0.5, line);
+            p.hline(hdr.x_range(), hdr.bottom() - 0.5, line);
+            let mut x = hdr.left();
+            for (i, (glyph, h)) in heads.iter().enumerate() {
+                let w = full * widths[i];
+                p.text(
+                    egui::pos2(x + 14.0, hdr.center().y),
+                    Align2::LEFT_CENTER,
+                    *glyph,
+                    egui::FontId::proportional(12.0),
+                    pal.faint,
+                );
+                p.text(
+                    egui::pos2(x + 36.0, hdr.center().y),
+                    Align2::LEFT_CENTER,
+                    *h,
+                    egui::FontId::proportional(13.5),
+                    pal.dim,
+                );
+                if i + 1 < heads.len() {
+                    p.vline(x + w - 0.5, hdr.y_range(), line);
+                }
+                x += w;
+            }
+            for c in recent {
+                let (row, r) = ui.allocate_exact_size(egui::vec2(full, row_h), egui::Sense::click());
+                let p = ui.painter();
+                p.rect_filled(row, 0.0, pal.hover.gamma_multiply(motion::hover(ui, &r)));
+                p.hline(row.x_range(), row.bottom() - 0.5, line);
+                let mut x = row.left();
+                for i in 0..4 {
+                    let w = full * widths[i];
+                    let cell = egui::Rect::from_min_size(egui::pos2(x, row.top()), egui::vec2(w, row_h));
+                    let pc = p.with_clip_rect(cell.shrink2(egui::vec2(4.0, 0.0)));
+                    let y = cell.center().y;
+                    match i {
+                        0 => {
+                            let mark = egui::Rect::from_center_size(egui::pos2(x + 25.0, y), egui::vec2(24.0, 24.0));
+                            icons::paint(ui, pal, c.driver, mark);
+                            pc.text(
+                                egui::pos2(x + 46.0, y),
+                                Align2::LEFT_CENTER,
+                                &c.name,
+                                egui::FontId::proportional(14.0),
+                                pal.text,
+                            );
+                        }
+                        1 => {
+                            pc.text(
+                                egui::pos2(x + 14.0, y),
+                                Align2::LEFT_CENTER,
+                                c.driver.label(),
+                                egui::FontId::proportional(14.0),
+                                pal.text,
+                            );
+                        }
+                        2 => {
+                            pc.text(
+                                egui::pos2(x + 14.0, y),
+                                Align2::LEFT_CENTER,
+                                c.endpoint(),
+                                egui::FontId::proportional(14.0),
+                                pal.dim,
+                            );
+                        }
+                        _ => {
+                            if !c.tag.is_empty() {
+                                status_pill(&pc, egui::pos2(x + 14.0, y), &c.tag, tag_color(pal, &c.tag));
+                            } else {
+                                pc.text(
+                                    egui::pos2(x + 14.0, y),
+                                    Align2::LEFT_CENTER,
+                                    "—",
+                                    egui::FontId::proportional(14.0),
+                                    pal.faint,
+                                );
+                            }
+                        }
+                    }
+                    if i < 3 {
+                        p.vline(x + w - 0.5, row.y_range(), line);
+                    }
+                    x += w;
+                }
+                let r = r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Click to connect");
+                if r.clicked() {
+                    cmds.push(Cmd::Connect(c.id));
+                }
+                r.context_menu(|ui| {
+                    if ui.button("Connect").clicked() {
+                        cmds.push(Cmd::Connect(c.id));
+                        ui.close_menu();
+                    }
+                    if ui.button("Edit…").clicked() {
+                        cmds.push(Cmd::EditConnection(c.id));
+                        ui.close_menu();
+                    }
+                    if ui.button("Duplicate…").clicked() {
+                        cmds.push(Cmd::DuplicateConnection(c.id));
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button(RichText::new("Delete…").color(pal.red)).clicked() {
+                        cmds.push(Cmd::DeleteConnection(c.id));
+                        ui.close_menu();
+                    }
+                });
+            }
+            ui.add_space(14.0);
+            ui.label(
+                RichText::new("Ctrl+N new connection  ·  Ctrl+O open file  ·  Ctrl+P open anything")
+                    .small()
+                    .color(pal.faint),
+            );
+        },
+    );
+}
+
+pub(crate) fn failed_card(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    cfg: &ConnConfig,
+    error: &str,
+    id: u64,
+    cmds: &mut Vec<Cmd>,
+) {
+    ui.vertical_centered(|ui| {
+        ui.add_space((ui.available_height() * 0.18).max(20.0));
+        egui::Frame::none()
+            .fill(pal.elevated)
+            .rounding(12.0)
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .inner_margin(22.0)
+            .show(ui, |ui| {
+                ui.set_width(520.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(format!("Could not connect to {}", cfg.name)).size(16.0).strong().color(pal.text),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(format!("{} · {}", cfg.driver.label(), cfg.endpoint())).color(pal.faint));
+                    ui.add_space(12.0);
+                    egui::Frame::none().fill(pal.red.gamma_multiply(0.12)).rounding(8.0).inner_margin(10.0).show(
+                        ui,
+                        |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(RichText::new(error).color(pal.red).monospace());
+                        },
+                    );
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        if accent_button(ui, pal, "Try again").clicked() {
+                            cmds.push(Cmd::Reconnect);
+                        }
+                        if soft_button(ui, pal, "Edit connection").clicked() {
+                            cmds.push(Cmd::EditConnection(id));
+                        }
+                        if soft_button(ui, pal, "Close").clicked() {
+                            cmds.push(Cmd::Disconnect(id));
+                        }
+                    });
+                });
+            });
+    });
+}
+
+pub(crate) fn connected_empty(ui: &mut egui::Ui, pal: &Palette, ws: &Workspace) {
+    ui.vertical_centered(|ui| {
+        ui.add_space((ui.available_height() * 0.3).max(20.0));
+        match ws.state {
+            ConnState::Connecting => {
+                matrix_loader(ui, pal, 4.0);
+                ui.add_space(18.0);
+                let body = ui.style().text_styles[&egui::TextStyle::Body].size;
+                shimmer_label(ui, pal, &format!("Connecting to {}…", ws.cfg.name), body);
+                if ws.cfg.ssh.is_some() {
+                    ui.add_space(2.0);
+                    ui.label(RichText::new("through SSH").size(12.0).color(pal.faint));
+                }
+            }
+            _ => {
+                ui.label(RichText::new("Pick a table on the left").size(16.0).color(pal.text));
+                ui.add_space(6.0);
+                ui.label(RichText::new("or press Ctrl+T to write a SQL query").color(pal.faint));
+            }
+        }
+    });
+}
+
+/// Horizontal padding of a page inside the card.
+pub(crate) const PAGE_X: f32 = 24.0;
+
+pub(crate) enum TableAct {
+    Reload,
+    ApplyFilter,
+    ClearFilter,
+    Sort(usize),
+    Page(i64),
+    PageSize(usize),
+    AddRow,
+    DeleteRow,
+    Discard,
+    Commit,
+    Export,
+    View(View),
+}
+
+pub(crate) fn table_view(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    settings: &store::Settings,
+    ws: &mut Workspace,
+    cmds: &mut Vec<Cmd>,
+) {
+    let ti = ws.active;
+    let driver = ws.driver();
+    let page_size = ws.page_size;
+    let tab = &mut ws.tabs[ti];
+    let id = tab.id;
+    let rel = tab.table().map(|t| t.2).unwrap_or(RelKind::Table);
+    let editable = rel == RelKind::Table && driver.editable();
+    let mut acts: Vec<TableAct> = Vec::new();
+
+    // Page header: table name, row count, where it lives.
+    egui::TopBottomPanel::top(egui::Id::new(("tbl-head", id)))
+        .frame(egui::Frame::none().inner_margin(egui::Margin { left: PAGE_X, right: PAGE_X, top: 22.0, bottom: 0.0 }))
+        .show_separator_line(false)
+        .show_inside(ui, |ui| {
+            let (schema, name) = tab.table().map(|(s, n, _)| (s.to_string(), n.to_string())).unwrap_or_default();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&name).font(theme::semibold(24.0)).color(pal.text));
+                if let Some(t) = tab.total {
+                    ui.add_space(2.0);
+                    count_badge(ui, pal, &group_digits(t));
+                }
+            });
+            ui.add_space(2.0);
+            let kind = if rel == RelKind::View { "View" } else { "Table" };
+            let place = if schema.is_empty() { String::new() } else { format!(" in {}", schema) };
+            let mode = if editable {
+                "Double-click a cell to edit, Ctrl+S to commit."
+            } else if rel == RelKind::Table {
+                "Read-only here; change data from the query editor."
+            } else {
+                "Read-only."
+            };
+            ui.label(
+                RichText::new(format!("{}{} · {}. {}", kind, place, driver.label(), mode)).size(13.5).color(pal.dim),
+            );
+            ui.add_space(18.0);
+            // View tabs, with actions on the right, over a hairline.
+            let row = ui.horizontal(|ui| {
+                let cur = if tab.view == View::Data { 0 } else { 1 };
+                if let Some(i) = view_tabs(ui, pal, &[("▦", "Data"), ("☰", "Structure")], cur) {
+                    acts.push(TableAct::View(if i == 0 { View::Data } else { View::Structure }));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let hint = if tab.loading { "Loading…" } else { "Refresh (Ctrl+R / F5)" };
+                    if refresh_button(ui, pal, false, tab.loading).on_hover_text(hint).clicked() {
+                        acts.push(TableAct::Reload);
+                    }
+                });
+            });
+            ui.add_space(10.0);
+            let y = row.response.rect.bottom() + 9.5;
+            ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0_f32, pal.border));
+            if tab.view == View::Data && driver.filterable() {
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    let cols = workspace::table_columns(tab);
+                    let col_label = if tab.filter.column == 0 {
+                        "Any column".to_string()
+                    } else {
+                        cols.get(tab.filter.column - 1).cloned().unwrap_or_default()
+                    };
+                    egui::ComboBox::from_id_salt(("fcol", id)).selected_text(col_label).width(140.0).show_ui(
+                        ui,
+                        |ui| {
+                            ui.selectable_value(&mut tab.filter.column, 0, "Any column");
+                            for (i, c) in cols.iter().enumerate() {
+                                ui.selectable_value(&mut tab.filter.column, i + 1, c);
+                            }
+                        },
+                    );
+                    egui::ComboBox::from_id_salt(("fop", id))
+                        .selected_text(tab.filter.op.label())
+                        .width(100.0)
+                        .show_ui(ui, |ui| {
+                            for op in FilterOp::ALL {
+                                ui.selectable_value(&mut tab.filter.op, op, op.label());
+                            }
+                        });
+                    if tab.filter.op.needs_value() {
+                        let r = ui.add(
+                            field(&mut tab.filter.value)
+                                .hint_text("Value — Enter to apply")
+                                .desired_width(220.0)
+                                .margin(egui::vec2(10.0, 5.0)),
+                        );
+                        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            acts.push(TableAct::ApplyFilter);
+                        }
+                    }
+                    if link_button(ui, pal, "+ Apply filter").clicked() {
+                        acts.push(TableAct::ApplyFilter);
+                    }
+                    if tab.filter.applied.is_some() && link_button(ui, pal, "Clear").clicked() {
+                        acts.push(TableAct::ClearFilter);
+                    }
+                });
+                ui.add_space(14.0);
+            } else {
+                ui.add_space(8.0);
+            }
+        });
+
+    if tab.view == View::Structure {
+        egui::CentralPanel::default().frame(egui::Frame::none()).show_inside(ui, |ui| {
+            structure(ui, pal, tab, driver);
+        });
+    } else {
+        // Bottom bar: row actions, pending changes, pagination.
+        egui::TopBottomPanel::bottom(egui::Id::new(("tbl-bottom", id)))
+            .exact_height(56.0)
+            .show_separator_line(false)
+            .frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(PAGE_X, 10.0)))
+            .show_inside(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    if editable {
+                        if soft_button(ui, pal, "+ Row").on_hover_text("Add a new row").clicked() {
+                            acts.push(TableAct::AddRow);
+                        }
+                        if soft_button(ui, pal, "− Row").on_hover_text("Delete the selected row (Delete)").clicked() {
+                            acts.push(TableAct::DeleteRow);
+                        }
+                    } else {
+                        ui.label(RichText::new("View · read-only").small().color(pal.faint));
+                    }
+                    if !tab.edits.is_empty() {
+                        ui.add_space(8.0);
+                        let n = tab.edits.count();
+                        let text = format!("{} pending {}", n, if n == 1 { "change" } else { "changes" });
+                        badge(
+                            ui,
+                            &text,
+                            pal.amber,
+                            pal.amber.gamma_multiply(0.10),
+                            Some(pal.amber.gamma_multiply(0.35)),
+                            Some(pal.amber),
+                        );
+                        ui.add_space(4.0);
+                        if soft_button(ui, pal, "Discard").clicked() {
+                            acts.push(TableAct::Discard);
+                        }
+                        if accent_button(ui, pal, "Commit changes").on_hover_text("Ctrl+S").clicked() {
+                            acts.push(TableAct::Commit);
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let total = tab.total;
+                        let shown = tab.page.as_ref().map(|p| p.rows.len()).unwrap_or(0);
+                        let has_next = match total {
+                            Some(t) => (tab.offset + shown) < t as usize,
+                            None => shown == page_size,
+                        };
+                        ui.add_enabled_ui(has_next && !tab.loading, |ui| {
+                            if icon_button(ui, pal, "›").on_hover_text("Next page").clicked() {
+                                acts.push(TableAct::Page(1));
+                            }
+                        });
+                        ui.add_enabled_ui(tab.offset > 0 && !tab.loading, |ui| {
+                            if icon_button(ui, pal, "‹").on_hover_text("Previous page").clicked() {
+                                acts.push(TableAct::Page(-1));
+                            }
+                        });
+                        let range = if shown == 0 {
+                            "0 rows".to_string()
+                        } else {
+                            format!("{}–{}", tab.offset + 1, tab.offset + shown)
+                        };
+                        let of = total.map(|t| format!(" of {}", group_digits(t))).unwrap_or_default();
+                        ui.add_space(2.0);
+                        ui.label(RichText::new(format!("{}{}", range, of)).size(12.0).color(pal.dim));
+                        ui.add_space(2.0);
+                        let mut ps = page_size;
+                        egui::ComboBox::from_id_salt(("psize", id))
+                            .selected_text(format!("{} / page", ps))
+                            .width(96.0)
+                            .show_ui(ui, |ui| {
+                                for s in PAGE_SIZES {
+                                    ui.selectable_value(&mut ps, s, format!("{} / page", s));
+                                }
+                            });
+                        if ps != page_size {
+                            acts.push(TableAct::PageSize(ps));
+                        }
+                        if let Some(p) = &tab.page {
+                            if soft_button(ui, pal, "Export CSV").on_hover_text("Export this page as CSV").clicked() {
+                                acts.push(TableAct::Export);
+                            }
+                            ui.label(RichText::new(format!("{:.1} ms", p.elapsed_ms)).size(12.0).color(pal.faint));
+                        }
+                    });
+                });
+            });
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().inner_margin(egui::Margin {
+                left: PAGE_X,
+                right: PAGE_X,
+                top: 0.0,
+                bottom: 0.0,
+            }))
+            .show_inside(ui, |ui| {
+                if let Some(err) = &tab.error {
+                    egui::Frame::none().fill(pal.red.gamma_multiply(0.12)).inner_margin(10.0).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(err).color(pal.red).monospace());
+                    });
+                }
+                let workspace::Tab { page, grid: gstate, edits, info, sort, .. } = tab;
+                match page {
+                    Some(rs) => {
+                        let sort_idx = sort.as_ref().and_then(|(c, asc)| rs.col(c).map(|i| (i, *asc)));
+                        let meta = info.as_ref().map(|i| i.columns.as_slice());
+                        let events = grid::show(
+                            ui,
+                            pal,
+                            rs,
+                            grid::GridOpts {
+                                id: egui::Id::new(("grid", id)),
+                                editable,
+                                row_offset: 0,
+                                font: settings.data_font,
+                                sort: sort_idx,
+                                meta,
+                            },
+                            gstate,
+                            Some(edits),
+                        );
+                        for e in events {
+                            match e {
+                                grid::GridEvent::Sort(c) => acts.push(TableAct::Sort(c)),
+                                grid::GridEvent::Status(s) => cmds.push(Cmd::Status(s)),
+                            }
+                        }
+                    }
+                    None => {
+                        if tab.loading {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space((ui.available_height() * 0.32).max(16.0));
+                                matrix_loader(ui, pal, 3.5);
+                            });
+                        }
+                    }
+                }
+            });
+    }
+
+    for a in acts {
+        match a {
+            TableAct::Reload => ws.reload(id),
+            TableAct::ApplyFilter => ws.apply_filter(id),
+            TableAct::ClearFilter => ws.clear_filter(id),
+            TableAct::Sort(c) => ws.sort_by(id, c),
+            TableAct::Page(d) => ws.go_page(id, d),
+            TableAct::PageSize(s) => {
+                ws.page_size = s;
+                if let Some(t) = ws.tabs.iter_mut().find(|t| t.id == id) {
+                    t.offset = 0;
+                }
+                ws.load_page(id);
+            }
+            TableAct::AddRow => {
+                let tab = &mut ws.tabs[ti];
+                if let Some(p) = &tab.page {
+                    grid::add_row(&mut tab.grid, &mut tab.edits, p);
+                }
+            }
+            TableAct::DeleteRow => {
+                let tab = &mut ws.tabs[ti];
+                if let Some(p) = &tab.page {
+                    if !grid::delete_selected(&mut tab.grid, &mut tab.edits, p) {
+                        cmds.push(Cmd::Status("Select a row first".into()));
+                    }
+                }
+            }
+            TableAct::Discard => {
+                let tab = &mut ws.tabs[ti];
+                tab.edits.clear();
+                tab.grid.editing = None;
+            }
+            TableAct::Commit => cmds.push(Cmd::Commit(id)),
+            TableAct::Export => {
+                let tab = &ws.tabs[ti];
+                if let Some(p) = &tab.page {
+                    cmds.push(Cmd::Export(p.clone(), tab.title.clone()));
+                }
+            }
+            TableAct::View(v) => ws.tabs[ti].view = v,
+        }
+    }
+}
+
+pub(crate) fn structure(ui: &mut egui::Ui, pal: &Palette, tab: &workspace::Tab, driver: Driver) {
+    let Some(info) = &tab.info else {
+        if let Some(e) = &tab.error {
+            ui.label(RichText::new(e).color(pal.red));
+        } else {
+            ui.vertical_centered(|ui| {
+                ui.add_space((ui.available_height() * 0.32).max(16.0));
+                matrix_loader(ui, pal, 3.5);
+            });
+        }
+        return;
+    };
+    egui::ScrollArea::vertical().id_salt(("structure", tab.id)).auto_shrink([false, false]).show(ui, |ui| {
+        egui::Frame::none().inner_margin(egui::Margin { left: PAGE_X, right: PAGE_X, top: 6.0, bottom: 16.0 }).show(
+            ui,
+            |ui| {
+                section(ui, pal, &format!("Columns ({})", info.columns.len()));
+                let rows: Vec<Vec<RichText>> = info
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| {
+                        let mut extra = String::new();
+                        if c.pk {
+                            extra.push_str("PRIMARY KEY  ");
+                        }
+                        extra.push_str(&c.extra);
+                        vec![
+                            RichText::new((i + 1).to_string()).color(pal.faint),
+                            RichText::new(if c.pk { format!("🔑 {}", c.name) } else { c.name.clone() })
+                                .strong()
+                                .color(pal.text),
+                            RichText::new(&c.ty).monospace().color(pal.dim),
+                            RichText::new(if c.nullable { "YES" } else { "NO" }).color(if c.nullable {
+                                pal.dim
+                            } else {
+                                pal.amber
+                            }),
+                            RichText::new(c.default.clone().unwrap_or_else(|| "—".into())).monospace().color(pal.dim),
+                            RichText::new(extra.trim()).color(pal.dim),
+                        ]
+                    })
+                    .collect();
+                simple_table(
+                    ui,
+                    pal,
+                    &["#", "Column", "Type", "Nullable", "Default", "Key / extra"],
+                    &[44.0, 200.0, 180.0, 90.0, 220.0],
+                    rows,
+                );
+                ui.add_space(18.0);
+                section(ui, pal, &format!("Indexes ({})", info.indexes.len()));
+                let rows: Vec<Vec<RichText>> = info
+                    .indexes
+                    .iter()
+                    .map(|(n, d)| {
+                        vec![RichText::new(n).strong().color(pal.text), RichText::new(d).monospace().color(pal.dim)]
+                    })
+                    .collect();
+                if rows.is_empty() {
+                    card(ui, pal, |ui| {
+                        ui.label(RichText::new("No indexes").color(pal.faint));
+                    });
+                } else {
+                    simple_table(ui, pal, &["Name", "Definition"], &[240.0], rows);
+                }
+                ui.add_space(18.0);
+                ui.horizontal(|ui| {
+                    section(ui, pal, &format!("Definition ({})", driver.short()));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if soft_button(ui, pal, "Copy").clicked() {
+                            ui.ctx().copy_text(info.ddl.clone());
+                        }
+                    });
+                });
+                card(ui, pal, |ui| {
+                    let mut ddl = info.ddl.clone();
+                    ui.add(egui::TextEdit::multiline(&mut ddl).code_editor().desired_width(f32::INFINITY).frame(false));
+                });
+            },
+        );
+    });
+}
+
+pub(crate) fn query_view(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    settings: &store::Settings,
+    ws: &mut Workspace,
+    cmds: &mut Vec<Cmd>,
+) {
+    let ti = ws.active;
+    let driver = ws.driver();
+    let tab = &mut ws.tabs[ti];
+    let id = tab.id;
+
+    if !ui.ctx().memory(|m| m.any_popup_open()) {
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Enter)) {
+            cmds.push(Cmd::Run(id, true));
+        } else if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter)) {
+            cmds.push(Cmd::Run(id, false));
+        }
+    }
+
+    egui::TopBottomPanel::top(egui::Id::new(("q-tool", id)))
+        .frame(egui::Frame::none().inner_margin(egui::Margin { left: PAGE_X, right: PAGE_X, top: 16.0, bottom: 12.0 }))
+        .show_separator_line(false)
+        .show_inside(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(!tab.running, |ui| {
+                    let (a, b) = tab.cursor;
+                    let label = if a != b { "▶ Run selection" } else { "▶ Run current" };
+                    if accent_button(ui, pal, label).on_hover_text("Ctrl+Enter").clicked() {
+                        cmds.push(Cmd::Run(id, false));
+                    }
+                    if soft_button(ui, pal, "Run all").on_hover_text("Ctrl+Shift+Enter").clicked() {
+                        cmds.push(Cmd::Run(id, true));
+                    }
+                });
+                if tab.running {
+                    spinner(ui, pal, 16.0);
+                    ui.label(RichText::new("Running…").small().color(pal.dim));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if let Some(rs) = tab.results.get(tab.shown) {
+                        if soft_button(ui, pal, "Export CSV").clicked() {
+                            cmds.push(Cmd::Export(
+                                rs.clone(),
+                                format!("{}-result", tab.title.replace(' ', "-").to_lowercase()),
+                            ));
+                        }
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · Ctrl+Enter runs the statement under the cursor",
+                            driver.language()
+                        ))
+                        .small()
+                        .color(pal.faint),
+                    );
+                });
+            });
+        });
+
+    let max_h = (ui.available_height() - 120.0).max(100.0);
+    egui::TopBottomPanel::top(egui::Id::new(("q-editor", id)))
+        .resizable(true)
+        .default_height((ui.available_height() * 0.42).clamp(120.0, 360.0))
+        .height_range(80.0..=max_h)
+        .show_separator_line(false)
+        .frame(egui::Frame::none().inner_margin(egui::Margin { left: PAGE_X, right: PAGE_X, top: 0.0, bottom: 14.0 }))
+        .show_inside(ui, |ui| {
+            egui::Frame::none()
+                .fill(pal.control)
+                .stroke(Stroke::new(1.0_f32, pal.border))
+                .rounding(10.0)
+                .inner_margin(egui::Margin { left: 8.0, right: 8.0, top: 12.0, bottom: 8.0 })
+                .show(ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    egui::ScrollArea::both().id_salt(("q-scroll", id)).auto_shrink([false, false]).show(ui, |ui| {
+                        let font = egui::FontId::monospace(settings.editor_font);
+                        let pal2 = *pal;
+                        let mut layouter = |ui: &egui::Ui, text: &str, _wrap: f32| {
+                            // No soft wrap: lines stay aligned with the gutter numbers.
+                            let mut job = editor::highlight_cached(ui.ctx(), text, &font, &pal2);
+                            job.wrap.max_width = f32::INFINITY;
+                            ui.fonts(|f| f.layout_job(job))
+                        };
+                        let lines = tab.sql.split('\n').count().max(1);
+                        let digits = lines.to_string().len().max(2);
+                        let numbers: String =
+                            (1..=lines).map(|n| format!("{:>w$}", n, w = digits)).collect::<Vec<_>>().join("\n");
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.horizontal_top(|ui| {
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(numbers).font(font.clone()).color(pal.faint.gamma_multiply(0.8)),
+                                )
+                                .selectable(false),
+                            );
+                            ui.add_space(14.0);
+                            let out = egui::TextEdit::multiline(&mut tab.sql)
+                                .id(egui::Id::new(("sql", id)))
+                                .code_editor()
+                                .hint_text(driver.editor_hint())
+                                .desired_width(f32::INFINITY)
+                                .min_size(ui.available_size())
+                                .margin(egui::vec2(0.0, 0.0))
+                                .lock_focus(true)
+                                .frame(false)
+                                .layouter(&mut layouter)
+                                .show(ui);
+                            if let Some(cr) = out.cursor_range {
+                                tab.cursor = (cr.primary.ccursor.index, cr.secondary.ccursor.index);
+                            }
+                        });
+                    });
+                });
+        });
+
+    egui::CentralPanel::default()
+        .frame(egui::Frame::none().inner_margin(egui::Margin { left: PAGE_X, right: PAGE_X, top: 0.0, bottom: 0.0 }))
+        .show_inside(ui, |ui| {
+            // Result switcher, over a hairline.
+            let bar = egui::Frame::none()
+                .inner_margin(egui::Margin { left: 0.0, right: 0.0, top: 0.0, bottom: 10.0 })
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let mut labels: Vec<String> = tab
+                            .results
+                            .iter()
+                            .enumerate()
+                            .map(|(i, r)| format!("Result {} · {} rows", i + 1, r.rows.len()))
+                            .collect();
+                        let has_err = tab.messages.iter().any(|m| !m.0);
+                        labels.push("Messages".into());
+                        let items: Vec<(&str, &str)> = labels
+                            .iter()
+                            .enumerate()
+                            .map(|(i, l)| {
+                                (
+                                    if i < tab.results.len() {
+                                        "▦"
+                                    } else if has_err {
+                                        "⚠"
+                                    } else {
+                                        "☰"
+                                    },
+                                    l.as_str(),
+                                )
+                            })
+                            .collect();
+                        let msg_idx = tab.results.len();
+                        let cur = if tab.show_messages || tab.results.is_empty() { msg_idx } else { tab.shown };
+                        if let Some(i) = view_tabs(ui, pal, &items, cur) {
+                            if i == msg_idx {
+                                tab.show_messages = true;
+                            } else {
+                                tab.shown = i;
+                                tab.show_messages = false;
+                                tab.result_sort = None;
+                                tab.result_grid = grid::GridState::default();
+                            }
+                        }
+                        if let Some(rs) = tab.results.get(tab.shown) {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new(format!("{:.1} ms", rs.elapsed_ms)).small().color(pal.faint));
+                            });
+                        }
+                    });
+                });
+            let r = bar.response.rect;
+            ui.painter().hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0_f32, pal.border));
+            if tab.show_messages || tab.results.is_empty() {
+                egui::ScrollArea::vertical().id_salt(("msgs", id)).auto_shrink([false, false]).show(ui, |ui| {
+                    egui::Frame::none().inner_margin(egui::Margin::symmetric(4.0, 14.0)).show(ui, |ui| {
+                        if tab.messages.is_empty() {
+                            ui.label(RichText::new("Run a query to see results here.").color(pal.faint));
+                        }
+                        for (ok, m) in &tab.messages {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(if *ok { "✓" } else { "✕" }).color(if *ok {
+                                    pal.green
+                                } else {
+                                    pal.red
+                                }));
+                                ui.label(RichText::new(m).monospace().color(if *ok { pal.text } else { pal.red }));
+                            });
+                            ui.add_space(4.0);
+                        }
+                    });
+                });
+            } else if let Some(rs) = tab.results.get_mut(tab.shown) {
+                let events = grid::show(
+                    ui,
+                    pal,
+                    rs,
+                    grid::GridOpts {
+                        id: egui::Id::new(("qgrid", id, tab.shown)),
+                        editable: false,
+                        row_offset: 0,
+                        font: settings.data_font,
+                        sort: tab.result_sort,
+                        meta: None,
+                    },
+                    &mut tab.result_grid,
+                    None,
+                );
+                for e in events {
+                    match e {
+                        grid::GridEvent::Sort(c) => {
+                            let asc = !matches!(tab.result_sort, Some((sc, true)) if sc == c);
+                            tab.result_sort = Some((c, asc));
+                            sort_rows(&mut rs.rows, c, asc);
+                        }
+                        grid::GridEvent::Status(s) => cmds.push(Cmd::Status(s)),
+                    }
+                }
+            }
+        });
+}
+
+pub(crate) fn sort_rows(rows: &mut [Vec<db::Cell>], c: usize, asc: bool) {
+    use std::cmp::Ordering;
+    rows.sort_by(|a, b| {
+        let ord = match (a.get(c), b.get(c)) {
+            (Some(db::Cell::Null), Some(db::Cell::Null)) => Ordering::Equal,
+            (Some(db::Cell::Null), _) => Ordering::Less,
+            (_, Some(db::Cell::Null)) => Ordering::Greater,
+            (Some(x), Some(y)) => {
+                let (dx, dy) = (x.display(), y.display());
+                match (dx.parse::<f64>(), dy.parse::<f64>()) {
+                    (Ok(a), Ok(b)) => a.partial_cmp(&b).unwrap_or(Ordering::Equal),
+                    _ => dx.to_lowercase().cmp(&dy.to_lowercase()),
+                }
+            }
+            _ => Ordering::Equal,
+        };
+        if asc {
+            ord
+        } else {
+            ord.reverse()
+        }
+    });
+}
+
+// --- dialogs ----------------------------------------------------------------------------
