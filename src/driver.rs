@@ -35,6 +35,7 @@ pub enum Driver {
     Elasticsearch,
     InfluxDb,
     LibSql,
+    D1,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,7 +122,7 @@ const PASSWORD: Field = secret(FieldKey::Password, "Password", "");
 const SSL: Field = f(FieldKey::Ssl, "SSL", "");
 
 impl Driver {
-    pub const ALL: [Driver; 17] = [
+    pub const ALL: [Driver; 18] = [
         Driver::Postgres,
         Driver::MySql,
         Driver::MariaDb,
@@ -139,6 +140,7 @@ impl Driver {
         Driver::InfluxDb,
         Driver::Sqlite,
         Driver::LibSql,
+        Driver::D1,
     ];
 
     pub fn label(self) -> &'static str {
@@ -160,6 +162,7 @@ impl Driver {
             Driver::Elasticsearch => "Elasticsearch",
             Driver::InfluxDb => "InfluxDB",
             Driver::LibSql => "libSQL",
+            Driver::D1 => "Cloudflare D1",
         }
     }
 
@@ -189,6 +192,7 @@ impl Driver {
             Driver::Elasticsearch => "Es",
             Driver::InfluxDb => "In",
             Driver::LibSql => "Ls",
+            Driver::D1 => "D1",
         }
     }
 
@@ -212,6 +216,7 @@ impl Driver {
             Driver::Elasticsearch => 0x00BFB3,
             Driver::InfluxDb => 0x9394FF,
             Driver::LibSql => 0x4FF8D2,
+            Driver::D1 => 0xF38020,
         }
     }
 
@@ -230,7 +235,7 @@ impl Driver {
             | Driver::DynamoDb
             | Driver::Elasticsearch
             | Driver::InfluxDb => Category::NoSql,
-            Driver::Sqlite | Driver::LibSql => Category::Embedded,
+            Driver::Sqlite | Driver::LibSql | Driver::D1 => Category::Embedded,
         }
     }
 
@@ -343,6 +348,11 @@ impl Driver {
                 file(Path, "URL or file", "libsql://db-org.turso.io or C:\\data\\app.db", true),
                 secret(Param("token"), "Auth token", "for remote databases"),
             ],
+            Driver::D1 => vec![
+                req(Param("account_id"), "Account ID", "32-character ID from the Cloudflare dashboard"),
+                req(Database, "Database", "name or ID"),
+                secret(Param("token"), "API token", "with the D1 Read or D1 Edit permission"),
+            ],
             Driver::BigQuery => vec![
                 req(Param("project"), "Project", "my-gcp-project"),
                 file(Param("key_file"), "Key file", "service account JSON (empty for the emulator)", false),
@@ -422,7 +432,8 @@ impl Driver {
 
     /// `schema.table`, or just `table` where the schema is implicit.
     pub fn qualified(self, schema: &str, table: &str) -> String {
-        let implicit = schema.is_empty() || (matches!(self, Driver::Sqlite | Driver::LibSql) && schema == "main");
+        let implicit =
+            schema.is_empty() || (matches!(self, Driver::Sqlite | Driver::LibSql | Driver::D1) && schema == "main");
         if implicit {
             self.quote_ident(table)
         } else if self == Driver::DuckDb && schema.contains('.') {
@@ -798,6 +809,7 @@ impl ConnConfig {
                 std::path::Path::new(p).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| p.into())
             }
             Driver::BigQuery => with_db(self.param("project").to_string()),
+            Driver::D1 => format!("D1 / {}", self.database.trim()),
             Driver::DynamoDb => {
                 let ep = self.param("endpoint");
                 with_db(if ep.is_empty() { self.param("region").to_string() } else { ep.to_string() })

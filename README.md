@@ -22,9 +22,9 @@
 
 Tabula is one small Rust binary built on [egui](https://github.com/emilk/egui). There is no
 Electron and no JVM: it starts instantly, pages through large tables without stalling, and
-talks to 17 engines through a single interface.
+talks to 18 engines through a single interface.
 
-- **One client, 17 engines** - PostgreSQL, MySQL, SQL Server, ClickHouse, MongoDB, Redis,
+- **One client, 18 engines** - PostgreSQL, MySQL, SQL Server, ClickHouse, MongoDB, Redis,
   DuckDB and more, every one tested against a live server.
 - **Over SSH** - reach databases behind a bastion with a built-in SSH tunnel: password, key file
   or agent login, host keys checked and remembered.
@@ -119,6 +119,7 @@ emulator for the two cloud services.
 | | InfluxDB | 1.8, 2.10 (InfluxQL) | - |
 | Embedded & edge | SQLite | bundled | - |
 | | libSQL / Turso | sqld 0.24, or a local file | - |
+| | Cloudflare D1 | not yet run against a live database | - |
 
 How the non-SQL engines appear:
 
@@ -146,8 +147,8 @@ Get both from the [latest release](../../releases/latest).
 
 | File | What it is |
 | --- | --- |
-| `tabula-0.1.1-setup.exe` | Installer for Windows 10 and 11 (x64). Installs for your user without asking for admin, adds a Start menu entry and can open `.sqlite` and `.duckdb` files. |
-| `tabula-0.1.1-windows-x64-portable.zip` | Portable build. Unzip anywhere and run `tabula.exe`. Connections and settings stay in the `data` folder beside it. |
+| `tabula-0.2.0-setup.exe` | Installer for Windows 10 and 11 (x64). Installs for your user without asking for admin, adds a Start menu entry and can open `.sqlite` and `.duckdb` files. |
+| `tabula-0.2.0-windows-x64-portable.zip` | Portable build. Unzip anywhere and run `tabula.exe`. Connections and settings stay in the `data` folder beside it. |
 
 Windows SmartScreen may warn about an unrecognized app because the files are not code-signed yet.
 Choose **More info → Run anyway**. `SHA256SUMS.txt` on the release page lists checksums for both files.
