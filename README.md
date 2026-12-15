@@ -147,8 +147,8 @@ Get both from the [latest release](../../releases/latest).
 
 | File | What it is |
 | --- | --- |
-| `tabula-0.1.1-setup.exe` | Installer for Windows 10 and 11 (x64). Installs for your user without asking for admin, adds a Start menu entry and can open `.sqlite` and `.duckdb` files. |
-| `tabula-0.1.1-windows-x64-portable.zip` | Portable build. Unzip anywhere and run `tabula.exe`. Connections and settings stay in the `data` folder beside it. |
+| `tabula-0.2.0-setup.exe` | Installer for Windows 10 and 11 (x64). Installs for your user without asking for admin, adds a Start menu entry and can open `.sqlite` and `.duckdb` files. |
+| `tabula-0.2.0-windows-x64-portable.zip` | Portable build. Unzip anywhere and run `tabula.exe`. Connections and settings stay in the `data` folder beside it. |
 
 Windows SmartScreen may warn about an unrecognized app because the files are not code-signed yet.
 Choose **More info → Run anyway**. `SHA256SUMS.txt` on the release page lists checksums for both files.
