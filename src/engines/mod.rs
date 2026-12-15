@@ -8,6 +8,7 @@ mod bigquery;
 #[cfg(feature = "cassandra")]
 mod cassandra;
 mod clickhouse;
+mod d1;
 #[cfg(feature = "duckdb")]
 mod duckdb;
 mod dynamodb;
@@ -90,6 +91,7 @@ pub fn connect(cfg: &ConnConfig) -> Result<Box<dyn Engine>, String> {
         Driver::DynamoDb => dynamodb::connect(cfg),
         Driver::Elasticsearch => elasticsearch::connect(cfg),
         Driver::InfluxDb => influxdb::connect(cfg),
+        Driver::D1 => d1::connect(cfg),
     }
 }
 
