@@ -1,5 +1,5 @@
-// Engine marks: the product logo where one is bundled (SVGs from techicons.dev in
-// assets/db), otherwise a two-letter monogram in the engine's colour.
+// Engine marks: the product logo where one is bundled (SVGs from techicons.dev,
+// tech-stack-icons.com and the vendors' own sites in assets/db), otherwise a two-letter monogram in the engine's colour.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -28,6 +28,18 @@ fn logo_file(driver: Driver) -> Option<(&'static str, &'static [u8], &'static [(
         Driver::Cassandra => svg!("cassandra", &[("#353333", "#D9D9DE")]),
         Driver::Elasticsearch => svg!("elasticsearch", &[("#343741", "#D9D9DE")]),
         Driver::InfluxDb => svg!("influxdb", &[("#020a47", "#A5A6FF")]),
+        Driver::MariaDb => svg!("mariadb", &[("#1f305f", "#8FA9E0")]),
+        // Black bars on light tiles, the brand yellow on dark ones.
+        Driver::ClickHouse => svg!("clickhouse", &[("#161616", "#faff69")]),
+        // Swap the black disc and the yellow mark, as DuckDB does on dark backgrounds.
+        Driver::DuckDb => svg!("duckdb", &[("#000", "#tmp"), ("#fff100", "#000"), ("#tmp", "#fff100")]),
+        Driver::DynamoDb => svg!("dynamodb", &[]),
+        // Google Cloud's product icon (cloud.google.com/icons).
+        Driver::BigQuery => svg!("bigquery", &[]),
+        // The mark from cockroachlabs.com: ink on light tiles, the brand lime on dark ones.
+        Driver::Cockroach => svg!("cockroachdb", &[("#151515", "#AEDE54")]),
+        // libSQL is Turso's fork of SQLite.
+        Driver::LibSql => svg!("turso", &[]),
         _ => None,
     }
 }

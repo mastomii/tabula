@@ -652,7 +652,7 @@ impl App {
                                     let text = RichText::new(t).size(12.5).color(if on { pal.on_accent } else { c });
                                     let b = egui::Button::new(text)
                                         .fill(if on { c } else { c.gamma_multiply(0.12) })
-                                        .stroke(Stroke::new(1.0_f32, if on { c } else { c.gamma_multiply(0.3) }))
+                                        .stroke(Stroke::new(1.5_f32, if on { c } else { c.gamma_multiply(0.55) }))
                                         .rounding(8.0)
                                         .min_size(egui::vec2(0.0, 28.0));
                                     if ui.add(b).clicked() {

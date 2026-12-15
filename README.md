@@ -146,8 +146,8 @@ Get both from the [latest release](../../releases/latest).
 
 | File | What it is |
 | --- | --- |
-| `tabula-0.1.0-setup.exe` | Installer for Windows 10 and 11 (x64). Installs for your user without asking for admin, adds a Start menu entry and can open `.sqlite` and `.duckdb` files. |
-| `tabula-0.1.0-windows-x64-portable.zip` | Portable build. Unzip anywhere and run `tabula.exe`. Connections and settings stay in the `data` folder beside it. |
+| `tabula-0.1.1-setup.exe` | Installer for Windows 10 and 11 (x64). Installs for your user without asking for admin, adds a Start menu entry and can open `.sqlite` and `.duckdb` files. |
+| `tabula-0.1.1-windows-x64-portable.zip` | Portable build. Unzip anywhere and run `tabula.exe`. Connections and settings stay in the `data` folder beside it. |
 
 Windows SmartScreen may warn about an unrecognized app because the files are not code-signed yet.
 Choose **More info → Run anyway**. `SHA256SUMS.txt` on the release page lists checksums for both files.
@@ -277,6 +277,7 @@ powershell -ExecutionPolicy Bypass -File packaging\package.ps1
 | `Ctrl+Enter` | Run the statement under the cursor |
 | `Ctrl+S` | Review and commit pending edits |
 | `Ctrl+R` / `F5` | Reload |
+| `Ctrl+B` | Show or hide the sidebar |
 
 <br />
 
@@ -347,7 +348,7 @@ To add an engine, add a `Driver` variant with its metadata in `driver.rs`, then 
 <sub>
 Released under the <a href="LICENSE">MIT License</a>.
 <br />
-Engine logos from <a href="https://techicons.dev">techicons.dev</a> by IcePanel; each is a trademark of its owner and identifies that engine only.
+Engine logos from <a href="https://techicons.dev">techicons.dev</a> by IcePanel, <a href="https://www.tech-stack-icons.com">tech-stack-icons.com</a> (MIT), the <a href="https://cloud.google.com/icons">Google Cloud icon library</a> (BigQuery) and <a href="https://www.cockroachlabs.com">cockroachlabs.com</a> (CockroachDB); each is a trademark of its owner and identifies that engine only. Vertica has no published mark, so it shows a monogram.
 <br />
 Fonts: <a href="https://github.com/rsms/inter">Inter</a> and <a href="https://github.com/floriankarsten/space-grotesk">Space Grotesk</a>, SIL Open Font License 1.1 (see <code>assets/fonts/LICENSES.txt</code>).
 </sub>

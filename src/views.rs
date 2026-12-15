@@ -4,7 +4,7 @@
 use super::*;
 
 /// The bar at the top of the card when there are no tabs: a breadcrumb.
-pub(crate) fn crumb_bar(ui: &mut egui::Ui, pal: &Palette, parts: &[&str]) {
+pub(crate) fn crumb_bar(ui: &mut egui::Ui, pal: &Palette, parts: &[&str], sidebar_hidden: bool, cmds: &mut Vec<Cmd>) {
     let r = egui::Frame::none()
         .inner_margin(egui::Margin { left: 20.0, right: 14.0, top: 0.0, bottom: 0.0 })
         .show(ui, |ui| {
@@ -19,6 +19,9 @@ pub(crate) fn crumb_bar(ui: &mut egui::Ui, pal: &Palette, parts: &[&str]) {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     window_buttons(ui, pal);
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        if sidebar_hidden && sidebar_toggle(ui, pal, true).clicked() {
+                            cmds.push(Cmd::ToggleSidebar);
+                        }
                         for (i, part) in parts.iter().enumerate() {
                             if i > 0 {
                                 ui.label(RichText::new("/").size(13.5).color(pal.faint));
@@ -38,7 +41,7 @@ pub(crate) fn crumb_bar(ui: &mut egui::Ui, pal: &Palette, parts: &[&str]) {
 pub(crate) const TAB_BAR_H: f32 = 48.0;
 
 /// The bar at the top of the card: where you are, then the open tabs.
-pub(crate) fn tab_bar(ui: &mut egui::Ui, pal: &Palette, ws: &mut Workspace, cmds: &mut Vec<Cmd>) {
+pub(crate) fn tab_bar(ui: &mut egui::Ui, pal: &Palette, ws: &mut Workspace, sidebar_hidden: bool, cmds: &mut Vec<Cmd>) {
     let mut activate = None;
     let bar = egui::Frame::none().inner_margin(egui::Margin { left: 20.0, right: 12.0, top: 0.0, bottom: 0.0 }).show(
         ui,
@@ -51,6 +54,9 @@ pub(crate) fn tab_bar(ui: &mut egui::Ui, pal: &Palette, ws: &mut Workspace, cmds
             );
             title_drag(ui, full, "drag-tabs");
             ui.horizontal_centered(|ui| {
+                if sidebar_hidden && sidebar_toggle(ui, pal, true).clicked() {
+                    cmds.push(Cmd::ToggleSidebar);
+                }
                 ui.label(RichText::new(&ws.cfg.name).size(13.5).color(pal.dim));
                 ui.label(RichText::new("/").size(13.5).color(pal.faint));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

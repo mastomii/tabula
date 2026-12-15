@@ -175,6 +175,7 @@ enum Cmd {
     DeleteConnection(u64),
     DuplicateConnection(u64),
     CloseTab(usize),
+    ToggleSidebar,
 }
 
 struct App {
@@ -454,6 +455,10 @@ impl App {
                     }
                 }
                 Cmd::CloseTab(i) => self.close_tab(i),
+                Cmd::ToggleSidebar => {
+                    self.saved.settings.sidebar_hidden = !self.saved.settings.sidebar_hidden;
+                    self.persist();
+                }
             }
         }
     }
@@ -475,6 +480,9 @@ impl App {
         }
         if pressed(Modifiers::COMMAND, Key::O) {
             cmds.push(Cmd::OpenFile);
+        }
+        if pressed(Modifiers::COMMAND, Key::B) {
+            cmds.push(Cmd::ToggleSidebar);
         }
         if self.ws().is_some() {
             if pressed(Modifiers::COMMAND, Key::T) {

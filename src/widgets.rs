@@ -114,7 +114,7 @@ pub(crate) fn status_pill(p: &egui::Painter, left_center: egui::Pos2, text: &str
         text,
         color,
         color.gamma_multiply(0.10),
-        Some(color.gamma_multiply(0.35)),
+        Some(color.gamma_multiply(0.5)),
         Some(color),
     );
 }
@@ -305,6 +305,25 @@ pub(crate) fn icon_button(ui: &mut egui::Ui, pal: &Palette, glyph: &str) -> egui
     resp
 }
 
+/// The show/hide sidebar button: a small window outline with its left column filled.
+pub(crate) fn sidebar_toggle(ui: &mut egui::Ui, pal: &Palette, hidden: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
+    let hot = motion::hover(ui, &resp);
+    let p = ui.painter();
+    p.rect_filled(rect, 6.0, pal.hover.gamma_multiply(hot));
+    let c = motion::mix(pal.dim, pal.text, hot);
+    let frame = egui::Rect::from_center_size(rect.center(), egui::vec2(14.0, 12.0));
+    p.rect_stroke(frame, 2.5, Stroke::new(1.3_f32, c));
+    let col = egui::Rect::from_min_max(frame.min, egui::pos2(frame.left() + 5.0, frame.bottom()));
+    if hidden {
+        p.vline(col.right(), frame.y_range(), Stroke::new(1.3_f32, c));
+    } else {
+        p.rect_filled(col, egui::Rounding { nw: 2.5, sw: 2.5, ne: 0.0, se: 0.0 }, c);
+    }
+    let tip = if hidden { "Show sidebar (Ctrl+B)" } else { "Hide sidebar (Ctrl+B)" };
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip)
+}
+
 pub(crate) fn small_icon(ui: &mut egui::Ui, pal: &Palette, glyph: &str) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
     let enabled = ui.is_enabled();
@@ -389,7 +408,7 @@ pub(crate) fn paint_badge(
     );
     p.rect_filled(rect, 6.0, fill);
     if let Some(b) = border {
-        p.rect_stroke(rect.shrink(0.5), 6.0, Stroke::new(1.0_f32, b));
+        p.rect_stroke(rect.shrink(0.75), 6.0, Stroke::new(1.5_f32, b));
     }
     let mut text_center = rect.center();
     if let Some(d) = dot {

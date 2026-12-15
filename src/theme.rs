@@ -204,6 +204,10 @@ pub fn apply(ctx: &Context, p: &Palette, body: f32, mono: f32) {
     style.visuals.widgets.active.rounding = Rounding::same(8.0);
     style.visuals.widgets.noninteractive.rounding = Rounding::same(8.0);
     style.visuals.widgets.open.rounding = Rounding::same(8.0);
+    // egui grows a hovered or pressed widget's frame by a point; sweeping the pointer over a
+    // form full of fields and buttons then reads as the dialog shaking. Hover is shown by colour.
+    style.visuals.widgets.hovered.expansion = 0.0;
+    style.visuals.widgets.active.expansion = 0.0;
     style.visuals.text_cursor.stroke = Stroke::new(2.0_f32, p.accent);
     style.visuals.striped = false;
     ctx.set_style(style);

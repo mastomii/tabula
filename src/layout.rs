@@ -5,6 +5,7 @@ use super::*;
 
 impl App {
     pub(crate) fn sidebar(&mut self, ctx: &egui::Context, pal: &Palette, cmds: &mut Vec<Cmd>) {
+        let hidden = self.saved.settings.sidebar_hidden;
         let resp = egui::SidePanel::left("sidebar")
             .resizable(true)
             .default_width(self.saved.settings.sidebar_width)
@@ -12,7 +13,7 @@ impl App {
             .show_separator_line(false)
             // No fill: the rounded window body painted in `update` shows through.
             .frame(egui::Frame::none().inner_margin(egui::Margin { left: 12.0, right: 12.0, top: 14.0, bottom: 12.0 }))
-            .show(ctx, |ui| {
+            .show_animated(ctx, !hidden, |ui| {
                 egui::TopBottomPanel::bottom("sidebar-foot")
                     .show_separator_line(false)
                     .frame(egui::Frame::none().inner_margin(egui::Margin {
@@ -26,8 +27,11 @@ impl App {
                     .frame(egui::Frame::none())
                     .show_inside(ui, |ui| self.sidebar_body(ui, pal, cmds));
             });
+        // Only a drag on the edge changes the width; the slide in and out must not be saved.
+        let Some(resp) = resp else { return };
         let w = resp.response.rect.width();
-        if (w - self.saved.settings.sidebar_width).abs() > 1.0 {
+        let dragging = ctx.input(|i| i.pointer.any_down());
+        if dragging && (w - self.saved.settings.sidebar_width).abs() > 1.0 {
             self.saved.settings.sidebar_width = w;
         }
     }
@@ -47,6 +51,9 @@ impl App {
             ui.label(RichText::new("Tabula").font(theme::brand(18.0)).color(pal.text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
+                if sidebar_toggle(ui, pal, false).clicked() {
+                    cmds.push(Cmd::ToggleSidebar);
+                }
                 if small_icon(ui, pal, "⚙").on_hover_text("Settings").clicked() {
                     self.dialog = Some(Dialog::Settings);
                 }
@@ -286,14 +293,15 @@ impl App {
         let saved_count = self.saved.connections.len();
         let recent: Vec<ConnConfig> = self.saved.connections.iter().take(9).cloned().collect();
         let card = egui::Frame::none().fill(pal.content).rounding(CARD_ROUNDING).outer_margin(egui::Margin {
-            left: 0.0,
+            // The sidebar's own margin is the gap on the left; without it, use the gutter.
+            left: if settings.sidebar_hidden { GUTTER } else { 0.0 },
             right: GUTTER,
             top: GUTTER,
             bottom: GUTTER,
         });
         let shown = egui::CentralPanel::default().frame(card).show(ctx, |ui| {
             let Some(ws) = self.current.and_then(|i| self.workspaces.get_mut(i)) else {
-                crumb_bar(ui, pal, &["Home"]);
+                crumb_bar(ui, pal, &["Home"], settings.sidebar_hidden, cmds);
                 ui.multiply_opacity(motion::appear(ui.ctx(), egui::Id::new("page"), 0, motion::SLOW));
                 welcome(ui, pal, &recent, saved_count, cmds);
                 return;
@@ -302,12 +310,12 @@ impl App {
                 if ws.tabs.is_empty() {
                     let e = e.clone();
                     let id = ws.cfg.id;
-                    crumb_bar(ui, pal, &[&ws.cfg.name.clone()]);
+                    crumb_bar(ui, pal, &[&ws.cfg.name.clone()], settings.sidebar_hidden, cmds);
                     failed_card(ui, pal, &ws.cfg, &e, id, cmds);
                     return;
                 }
             }
-            tab_bar(ui, pal, ws, cmds);
+            tab_bar(ui, pal, ws, settings.sidebar_hidden, cmds);
             let Some(tab) = ws.tabs.get(ws.active) else {
                 connected_empty(ui, pal, ws);
                 return;

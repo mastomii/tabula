@@ -24,6 +24,8 @@ pub struct Settings {
     pub page_size: usize,
     pub show_views: bool,
     pub sidebar_width: f32,
+    /// The sidebar is folded away (Ctrl+B); the content card takes the whole window.
+    pub sidebar_hidden: bool,
 }
 
 impl Default for Settings {
@@ -36,6 +38,7 @@ impl Default for Settings {
             page_size: 300,
             show_views: true,
             sidebar_width: crate::theme::SIDEBAR_WIDTH_DEFAULT,
+            sidebar_hidden: false,
         }
     }
 }
