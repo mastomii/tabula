@@ -193,7 +193,7 @@ pub fn show(
                 for c in 0..ncol {
                     header.col(|ui| {
                         let cell = ui.max_rect();
-                        let hit = ui.interact(cell, opts.id.with(("hdr", c)), egui::Sense::click());
+                        let hit = crate::widgets::hand(ui.interact(cell, opts.id.with(("hdr", c)), egui::Sense::click()));
                         if hit.hovered() {
                             ui.painter().rect_filled(cell, 0.0, pal.hover);
                         }

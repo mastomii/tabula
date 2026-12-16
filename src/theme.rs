@@ -199,6 +199,9 @@ pub fn apply(ctx: &Context, p: &Palette, body: f32, mono: f32) {
     style.spacing.icon_width = 14.0;
     style.spacing.icon_spacing = 6.0;
     style.spacing.scroll.bar_width = 9.0;
+    // Every egui::Button (menus, dialogs, the accent and soft buttons) shows the pointing hand;
+    // widgets drawn by hand get it through `widgets::hand`.
+    style.visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
     style.visuals.widgets.inactive.rounding = Rounding::same(8.0);
     style.visuals.widgets.hovered.rounding = Rounding::same(8.0);
     style.visuals.widgets.active.rounding = Rounding::same(8.0);

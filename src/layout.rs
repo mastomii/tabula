@@ -55,7 +55,7 @@ impl App {
                     cmds.push(Cmd::ToggleSidebar);
                 }
                 if small_icon(ui, pal, "⚙").on_hover_text("Settings").clicked() {
-                    self.dialog = Some(Dialog::Settings);
+                    self.dialog = Some(Dialog::Settings(SettingsUi::default()));
                 }
                 let (glyph, tip) = if self.saved.settings.dark { ("☀", "Light mode") } else { ("☾", "Dark mode") };
                 if small_icon(ui, pal, glyph).on_hover_text(tip).clicked() {
@@ -415,7 +415,7 @@ pub(crate) fn square_button(ui: &mut egui::Ui, pal: &Palette, glyph: &str, size:
         egui::FontId::proportional(15.0),
         if enabled { pal.text } else { pal.faint },
     );
-    resp
+    hand(resp)
 }
 
 /// Looks like a search field, acts like a button (opens the finder).
@@ -531,7 +531,7 @@ pub(crate) fn schema_row(ui: &mut egui::Ui, pal: &Palette, name: &str, open: boo
         egui::FontId::proportional(12.5),
         pal.dim,
     );
-    resp
+    hand(resp)
 }
 
 pub(crate) fn table_row(

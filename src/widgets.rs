@@ -35,6 +35,7 @@ pub(crate) fn window_buttons(ui: &mut egui::Ui, pal: &Palette) {
     ui.spacing_mut().item_spacing.x = 2.0;
     let button = |ui: &mut egui::Ui, danger: bool| {
         let (rect, r) = ui.allocate_exact_size(egui::vec2(34.0, 28.0), egui::Sense::click());
+        let r = hand(r);
         let t = motion::hover(ui, &r);
         ui.painter().rect_filled(rect, 7.0, (if danger { pal.red } else { pal.hover }).gamma_multiply(t));
         (rect, r, t)
@@ -302,7 +303,7 @@ pub(crate) fn icon_button(ui: &mut egui::Ui, pal: &Palette, glyph: &str) -> egui
         egui::FontId::proportional(15.0),
         if enabled { pal.text } else { pal.faint },
     );
-    resp
+    hand(resp)
 }
 
 /// The show/hide sidebar button: a small window outline with its left column filled.
@@ -435,6 +436,40 @@ pub(crate) fn badge(
 }
 
 /// Text-only button, for secondary actions in a row of controls.
+/// The pointing hand over anything clickable and enabled. Plain `egui::Button`s get it from
+/// `Visuals::interact_cursor` (see `theme::apply`); everything drawn by hand passes its
+/// response through here.
+pub(crate) fn hand(r: egui::Response) -> egui::Response {
+    if r.enabled() && r.sense.click {
+        r.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        r
+    }
+}
+
+/// A destructive action: white on red.
+pub(crate) fn danger_button(ui: &mut egui::Ui, pal: &Palette, label: &str) -> egui::Response {
+    let hi = motion::mix(pal.red, Color32::WHITE, 0.12);
+    eased_button(ui, RichText::new(label).size(12.5).strong().color(Color32::WHITE), pal.red, hi, Stroke::NONE)
+}
+
+/// One entry in a vertical section list (the settings window's left column).
+pub(crate) fn nav_item(ui: &mut egui::Ui, pal: &Palette, label: &str, selected: bool) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
+    let on = motion::toggle(ui.ctx(), r.id, selected, motion::MEDIUM);
+    let hot = if selected { 0.0 } else { motion::hover(ui, &r) };
+    ui.painter().rect(rect, 7.0, pal.active.gamma_multiply(on), Stroke::new(1.0_f32, pal.border_hi.gamma_multiply(on)));
+    ui.painter().rect_filled(rect, 7.0, pal.hover.gamma_multiply(hot * 0.7));
+    ui.painter().text(
+        egui::pos2(rect.left() + 10.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(13.0),
+        motion::mix(pal.dim, pal.text, on.max(hot)),
+    );
+    r.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 pub(crate) fn link_button(ui: &mut egui::Ui, pal: &Palette, label: &str) -> egui::Response {
     let font = egui::FontId::proportional(13.0);
     let g = ui.painter().layout_no_wrap(label.to_string(), font, pal.dim);
@@ -516,7 +551,7 @@ pub(crate) fn segmented(ui: &mut egui::Ui, pal: &Palette, labels: &[&str], selec
     }
     let mut clicked = None;
     for (i, (g, seg)) in galleys.into_iter().zip(segs).enumerate() {
-        let r = ui.interact(seg, ui.id().with(("seg", labels[i], i)), egui::Sense::click());
+        let r = hand(ui.interact(seg, ui.id().with(("seg", labels[i], i)), egui::Sense::click()));
         let on = i == selected;
         let hot = if on { 0.0 } else { motion::hover(ui, &r) };
         ui.painter().rect_filled(seg.shrink(1.0), 5.0, pal.hover.gamma_multiply(hot * 0.7));

@@ -172,6 +172,7 @@ dependencies = [
  "blake2",
  "cpufeatures 0.3.2",
  "password-hash",
+ "zeroize",
 ]
 
 [[package]]
@@ -5987,13 +5988,16 @@ dependencies = [
 
 [[package]]
 name = "tabula"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
+ "aes-gcm",
+ "argon2",
  "base64 0.22.1",
  "duckdb",
  "eframe",
  "egui",
  "egui_extras",
+ "getrandom 0.3.4",
  "hmac 0.12.1",
  "keyring",
  "mongodb",
@@ -6015,6 +6019,7 @@ dependencies = [
  "tokio-util",
  "ureq 2.12.1",
  "winresource",
+ "zeroize",
 ]
 
 [[package]]
