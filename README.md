@@ -35,6 +35,8 @@ talks to 18 engines through a single interface.
 - **Safe mode** - production connections ask before running anything that changes data.
 - **Secrets stay in your OS keychain** - passwords and tokens are kept in Windows Credential
   Manager, macOS Keychain or the Secret Service, never in the config file.
+- **Optional master password** - encrypt every saved connection with a password only you know,
+  with a recovery key in case you forget it, a lock screen and automatic lock when idle.
 - **Fluid, quiet UI** - light and dark themes with a crossfade, eased hovers, sliding tabs and
   dialogs that rise into place.
 
@@ -299,7 +301,8 @@ Tabula keeps everything in one data folder, chosen in this order:
 
 The data folder holds:
 
-- `connections.json` - saved connections and settings, without secrets.
+- `connections.json` - saved connections and settings, without secrets. With a master password,
+  the connections in it are encrypted.
 - `known_hosts` - SSH host keys trusted on first connection. Delete a line to accept a server's new key.
 - `sample.sqlite` - the sample database, created on first launch.
 
@@ -307,7 +310,29 @@ Passwords, SSH passwords, key passphrases, tokens and connection URIs that carry
 stored in the operating system's credential store (Windows Credential Manager, macOS Keychain or
 the Secret Service), one entry per connection. They are never written to `connections.json`. Only
 when no credential store is available (for example a Linux system without a Secret Service) are
-they kept in the file instead.
+they kept in the file instead, and Tabula says so in the connection dialog and under
+**Settings → Storage**. Secrets longer than one entry allows, such as AWS session tokens, are split
+across several entries. On macOS and Linux `connections.json` is readable by your user only. If it
+cannot be read, Tabula moves it aside as `connections.unreadable.json` rather than overwrite it.
+
+### Master password
+
+**Settings → Security → Set master password** encrypts every saved connection (names, hosts,
+users, passwords and tokens) inside `connections.json`, and the credential store is no longer
+used. App settings stay readable. A random data key encrypts the connections with AES-256-GCM, and
+that key is stored twice: once under a key derived from your password (Argon2id, 64 MiB, 3
+passes) and once under a recovery key, 160 random bits shown when you set the password.
+
+- Tabula opens on a lock screen and asks for the password. **Lock now** locks at once, and it can
+  lock itself after 5, 15, 30 or 60 idle minutes. Locking closes every open connection.
+- **Forgot password?** opens it with the recovery key; you then choose a new password and get a
+  new recovery key.
+- Changing the password keeps the recovery key. **New recovery key…**, a reset through the
+  recovery key, or removing the password and setting it again all replace it.
+- Without the password or the recovery key the connections cannot be decrypted. **Delete
+  connections and start over** clears them and keeps the encrypted file as
+  `connections.locked-backup.json`.
+- **Remove…** turns encryption off and moves passwords and tokens back to the credential store.
 
 The installer puts the program in `%LOCALAPPDATA%\Programs\Tabula` (or `Program Files` for an
 all-users install). Uninstalling removes the program but keeps the data folder and saved
@@ -326,7 +351,8 @@ src/
   main.rs        app state, commands, shortcuts
   layout.rs      sidebar and content card
   views.rs       welcome page, table grid and structure, query editor
-  dialogs.rs     connection editor (engine picker, URL import), settings, finder
+  dialogs.rs     connection editor (engine picker, URL import), finder
+  settings.rs    settings window, master password forms, lock screen
   widgets.rs     buttons, badges, modals, window chrome
   motion.rs      easing, hover, entrance and crossfade helpers
   grid.rs        the data grid and its edit buffer
@@ -335,6 +361,7 @@ src/
   driver.rs      engine metadata, quoting, paging SQL, URL parsing, worker thread
   engines/       one file per engine, behind the Engine trait; ssh.rs holds the SSH tunnel
   store.rs       saved connections, settings and the credential store
+  lock.rs        master password and recovery key encryption (Argon2id, AES-256-GCM)
   theme.rs       palette, type and spacing
 assets/          app icon, engine logos, fonts
 docs/            README screenshots
