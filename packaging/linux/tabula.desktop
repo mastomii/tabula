@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Tabula
+GenericName=Database Client
+Comment=Native database client for SQL, NoSQL and analytics engines
+Exec=tabula
+Icon=tabula
+Terminal=false
+Categories=Development;Database;
+Keywords=sql;database;postgres;mysql;sqlite;mongodb;redis;duckdb;
+StartupWMClass=tabula
