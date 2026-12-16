@@ -268,7 +268,7 @@ pub(crate) fn driver_picker(ui: &mut egui::Ui, pal: &Palette, d: &mut ConnDraft)
 fn ssh_rows(ui: &mut egui::Ui, pal: &Palette, d: &mut ConnDraft) {
     field_label(ui, pal, "SSH");
     let mut on = d.cfg.ssh.is_some();
-    let toggle = ui.checkbox(&mut on, "Connect through an SSH server");
+    let toggle = hand(ui.checkbox(&mut on, "Connect through an SSH server"));
     if toggle.changed() {
         if on {
             // Bring the new rows into view inside the fixed-height form.
@@ -445,7 +445,9 @@ impl App {
         }
         match &mut dialog {
             Dialog::Connection(d) => keep &= self.connection_dialog(ctx, pal, d),
-            Dialog::Settings => keep &= self.settings_dialog(ctx, pal),
+            // Escape never closes a recovery key that has not been confirmed as saved.
+            Dialog::Settings(st) => keep = (keep || st.revealing()) && self.settings_dialog(ctx, pal, st),
+            Dialog::RecoveryKey(r) => keep = self.recovery_dialog(ctx, pal, r),
             Dialog::Confirm(c) => {
                 let mut go = false;
                 let title = match c.action {
@@ -526,9 +528,15 @@ impl App {
                     keep = false;
                     self.disconnect(id);
                     self.saved.connections.retain(|c| c.id != id);
-                    store::forget(id);
                     self.persist();
                     self.status = format!("Deleted {}", name);
+                    if !self.saved.protected() && !store::forget(id) {
+                        self.status = format!(
+                            "Deleted {}, but its password could not be removed from {}",
+                            name,
+                            store::credential_store_name()
+                        );
+                    }
                 }
             }
             Dialog::DiscardTab { conn, tab } => {
@@ -671,7 +679,7 @@ impl App {
                                 ssh_rows(ui, pal, d);
                             }
                             field_label(ui, pal, "Safe mode");
-                            ui.checkbox(&mut d.cfg.safe_mode, "Ask before running statements that change data");
+                            hand(ui.checkbox(&mut d.cfg.safe_mode, "Ask before running statements that change data"));
                             ui.end_row();
                         },
                     );
@@ -704,11 +712,21 @@ impl App {
                     .iter()
                     .any(|f| f.secret && matches!(f.key, FieldKey::Param(k) if !d.cfg.param(k).is_empty()));
             if has_secret {
-                ui.label(
-                    RichText::new("Passwords and tokens are kept in the system credential store.")
-                        .small()
-                        .color(pal.faint),
-                );
+                let (text, color) = if self.saved.protected() {
+                    ("Passwords and tokens are encrypted with your master password.".to_string(), pal.faint)
+                } else if store::secrets_in_file() {
+                    (
+                        format!(
+                            "{} could not be reached, so passwords are saved in connections.json without \
+                             encryption. Set a master password in Settings to encrypt them.",
+                            store::credential_store_name()
+                        ),
+                        pal.amber,
+                    )
+                } else {
+                    (format!("Passwords and tokens are kept in {}.", store::credential_store_name()), pal.faint)
+                };
+                ui.add(egui::Label::new(RichText::new(text).small().color(color)).wrap());
             }
             ui.add_space(12.0);
             ui.horizontal(|ui| {
@@ -773,64 +791,6 @@ impl App {
                 }
                 Err(e) => d.error = Some(e),
             }
-        }
-        keep
-    }
-
-    pub(crate) fn settings_dialog(&mut self, ctx: &egui::Context, pal: &Palette) -> bool {
-        let mut keep = true;
-        let before_page = self.saved.settings.page_size;
-        let s = &mut self.saved.settings;
-        modal(ctx, pal, "settings", 440.0, |ui| {
-            ui.label(RichText::new("Settings").size(17.0).strong().color(pal.text));
-            ui.add_space(12.0);
-            egui::Grid::new("settings-form").num_columns(2).spacing([18.0, 10.0]).show(ui, |ui| {
-                field_label(ui, pal, "Theme");
-                if let Some(i) = segmented(ui, pal, &["Dark", "Light"], if s.dark { 0 } else { 1 }) {
-                    s.dark = i == 0;
-                }
-                ui.end_row();
-                field_label(ui, pal, "Interface text");
-                size_slider(ui, pal, &mut s.ui_font, 11.0..=18.0);
-                ui.end_row();
-                field_label(ui, pal, "Data grid text");
-                size_slider(ui, pal, &mut s.data_font, theme::DATA_MIN_FONT_SIZE..=theme::DATA_MAX_FONT_SIZE);
-                ui.end_row();
-                field_label(ui, pal, "SQL editor text");
-                size_slider(ui, pal, &mut s.editor_font, theme::EDITOR_MIN_FONT_SIZE..=theme::EDITOR_MAX_FONT_SIZE);
-                ui.end_row();
-                field_label(ui, pal, "Rows per page");
-                egui::ComboBox::from_id_salt("page-size").selected_text(s.page_size.to_string()).show_ui(ui, |ui| {
-                    for p in PAGE_SIZES {
-                        ui.selectable_value(&mut s.page_size, p, p.to_string());
-                    }
-                });
-                ui.end_row();
-                field_label(ui, pal, "Sidebar");
-                ui.checkbox(&mut s.show_views, "Show views in the table list");
-                ui.end_row();
-            });
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new(format!("Settings file: {}", store::data_dir().join("connections.json").display()))
-                    .small()
-                    .color(pal.faint),
-            );
-            ui.add_space(12.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if accent_button(ui, pal, "Done").clicked() {
-                    keep = false;
-                }
-            });
-        });
-        self.saved.settings.clamp();
-        if self.saved.settings.page_size != before_page {
-            for ws in &mut self.workspaces {
-                ws.page_size = self.saved.settings.page_size;
-            }
-        }
-        if !keep {
-            self.persist();
         }
         keep
     }
@@ -937,6 +897,7 @@ impl App {
                             for (i, (_, name, sub)) in items.iter().enumerate() {
                                 let (rect, resp) = ui
                                     .allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
+                                let resp = hand(resp);
                                 if i == f.sel || resp.hovered() {
                                     ui.painter().rect_filled(
                                         rect,
@@ -989,7 +950,7 @@ impl App {
                                 ws.new_query("");
                             }
                         }
-                        "Settings" => self.dialog = Some(Dialog::Settings),
+                        "Settings" => self.dialog = Some(Dialog::Settings(SettingsUi::default())),
                         _ => {}
                     },
                 }

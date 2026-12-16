@@ -85,6 +85,7 @@ pub(crate) fn tab_bar(ui: &mut egui::Ui, pal: &Palette, ws: &mut Workspace, side
                                     );
                                     let w = w * (0.55 + 0.45 * grow);
                                     let (rect, r) = ui.allocate_exact_size(egui::vec2(w, 30.0), egui::Sense::click());
+                                    let r = hand(r);
                                     ui.set_opacity(grow);
                                     let on = motion::toggle(ui.ctx(), r.id, active, motion::MEDIUM);
                                     let hot = motion::hover(ui, &r);
@@ -128,7 +129,7 @@ pub(crate) fn tab_bar(ui: &mut egui::Ui, pal: &Palette, ws: &mut Workspace, side
                                         egui::pos2(rect.right() - 14.0, rect.center().y),
                                         egui::vec2(18.0, 18.0),
                                     );
-                                    let cr = ui.interact(close, ui.id().with(("close", tab.id)), egui::Sense::click());
+                                    let cr = hand(ui.interact(close, ui.id().with(("close", tab.id)), egui::Sense::click()));
                                     ui.painter().rect_filled(
                                         close,
                                         5.0,
@@ -501,23 +502,29 @@ pub(crate) fn table_view(
                     } else {
                         cols.get(tab.filter.column - 1).cloned().unwrap_or_default()
                     };
-                    egui::ComboBox::from_id_salt(("fcol", id)).selected_text(col_label).width(140.0).show_ui(
-                        ui,
-                        |ui| {
-                            ui.selectable_value(&mut tab.filter.column, 0, "Any column");
-                            for (i, c) in cols.iter().enumerate() {
-                                ui.selectable_value(&mut tab.filter.column, i + 1, c);
-                            }
-                        },
+                    hand(
+                        egui::ComboBox::from_id_salt(("fcol", id))
+                            .selected_text(col_label)
+                            .width(140.0)
+                            .show_ui(ui, |ui| {
+                                hand(ui.selectable_value(&mut tab.filter.column, 0, "Any column"));
+                                for (i, c) in cols.iter().enumerate() {
+                                    hand(ui.selectable_value(&mut tab.filter.column, i + 1, c));
+                                }
+                            })
+                            .response,
                     );
-                    egui::ComboBox::from_id_salt(("fop", id))
-                        .selected_text(tab.filter.op.label())
-                        .width(100.0)
-                        .show_ui(ui, |ui| {
-                            for op in FilterOp::ALL {
-                                ui.selectable_value(&mut tab.filter.op, op, op.label());
-                            }
-                        });
+                    hand(
+                        egui::ComboBox::from_id_salt(("fop", id))
+                            .selected_text(tab.filter.op.label())
+                            .width(100.0)
+                            .show_ui(ui, |ui| {
+                                for op in FilterOp::ALL {
+                                    hand(ui.selectable_value(&mut tab.filter.op, op, op.label()));
+                                }
+                            })
+                            .response,
+                    );
                     if tab.filter.op.needs_value() {
                         let r = ui.add(
                             field(&mut tab.filter.value)
@@ -611,14 +618,17 @@ pub(crate) fn table_view(
                         ui.label(RichText::new(format!("{}{}", range, of)).size(12.0).color(pal.dim));
                         ui.add_space(2.0);
                         let mut ps = page_size;
-                        egui::ComboBox::from_id_salt(("psize", id))
-                            .selected_text(format!("{} / page", ps))
-                            .width(96.0)
-                            .show_ui(ui, |ui| {
-                                for s in PAGE_SIZES {
-                                    ui.selectable_value(&mut ps, s, format!("{} / page", s));
-                                }
-                            });
+                        hand(
+                            egui::ComboBox::from_id_salt(("psize", id))
+                                .selected_text(format!("{} / page", ps))
+                                .width(96.0)
+                                .show_ui(ui, |ui| {
+                                    for s in PAGE_SIZES {
+                                        hand(ui.selectable_value(&mut ps, s, format!("{} / page", s)));
+                                    }
+                                })
+                                .response,
+                        );
                         if ps != page_size {
                             acts.push(TableAct::PageSize(ps));
                         }

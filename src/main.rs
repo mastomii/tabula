@@ -9,8 +9,10 @@ mod engines;
 mod grid;
 mod icons;
 mod layout;
+mod lock;
 mod motion;
 mod png;
+mod settings;
 mod store;
 mod theme;
 mod views;
@@ -23,6 +25,7 @@ use std::sync::mpsc::Receiver;
 use egui::{Align, Align2, Color32, Key, Layout, Modifiers, RichText, Stroke};
 
 use dialogs::*;
+use settings::{LockUi, Reveal, Section, SettingsUi};
 use driver::{Category, ConnConfig, Driver, FieldKey, RelKind, ResultSet, SslPref, TableRef};
 use store::{Saved, PAGE_SIZES};
 use theme::Palette;
@@ -138,7 +141,9 @@ struct Confirm {
 
 enum Dialog {
     Connection(ConnDraft),
-    Settings,
+    Settings(SettingsUi),
+    /// A new recovery key, after the master password was reset with the old one.
+    RecoveryKey(Reveal),
     Confirm(Confirm),
     DeleteConnection(u64),
     DiscardTab { conn: u64, tab: u64 },
@@ -190,6 +195,12 @@ struct App {
     open_on_start: Option<PathBuf>,
     style_key: Option<([u8; 4], u32, u32)>,
     title: String,
+    /// The lock screen, shown while the master password has not been entered.
+    lock_ui: LockUi,
+    /// Input time of the last activity, for the automatic lock.
+    last_active: f64,
+    /// "Lock now" was chosen in a dialog; done once the dialogs are drawn.
+    lock_requested: bool,
 }
 
 impl App {
@@ -198,7 +209,7 @@ impl App {
         egui_extras::install_image_loaders(ctx);
         let mut saved = store::load();
         let mut status = "Ready".to_string();
-        if saved.connections.is_empty() {
+        if saved.connections.is_empty() && !saved.protected() {
             // First run: offer something to click right away.
             match store::sample_connection(1) {
                 Ok(c) => {
@@ -219,6 +230,9 @@ impl App {
             open_on_start: None,
             style_key: None,
             title: String::new(),
+            lock_ui: LockUi::default(),
+            last_active: 0.0,
+            lock_requested: false,
         }
     }
 
@@ -529,7 +543,7 @@ impl App {
         let since = shot.frames - shot.stage_frame;
         match shot.stage {
             0 => {
-                if let Some(name) = shot.open.clone() {
+                if let Some(name) = shot.open.clone().filter(|_| !self.saved.locked()) {
                     if name == "sample" {
                         self.open_sample(ctx);
                     } else if let Some(c) = self.saved.connections.iter().find(|c| c.name == name) {
@@ -602,7 +616,10 @@ impl App {
                             self.dialog = Some(Dialog::Connection(d));
                         }
                         Some("picker") => self.dialog = Some(Dialog::Connection(ConnDraft::new(self.saved.next_id()))),
-                        Some("settings") => self.dialog = Some(Dialog::Settings),
+                        Some(s) if s.starts_with("settings") => {
+                            let section = Section::named(s.split_once(':').map(|(_, n)| n).unwrap_or(""));
+                            self.dialog = Some(Dialog::Settings(SettingsUi::at(section)));
+                        }
                         Some("finder") => {
                             self.finder = Some(Finder { query: "ord".into(), sel: 0, focus: true });
                         }
@@ -663,9 +680,6 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drive_screenshot(ctx);
-        if let Some(path) = self.open_on_start.take() {
-            self.open_path(ctx, &path);
-        }
 
         let pal = self.pal(ctx);
         let s = &self.saved.settings;
@@ -675,6 +689,26 @@ impl eframe::App for App {
             theme::apply(ctx, &pal, s.ui_font, s.editor_font);
             self.style_key = Some(key);
         }
+
+        // Nothing but the lock screen until the master password is entered.
+        if self.saved.locked() {
+            ctx.layer_painter(egui::LayerId::background()).rect_filled(ctx.screen_rect(), window_rounding(ctx), pal.window);
+            self.lock_screen(ctx, &pal);
+            if self.title != "Tabula" {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Title("Tabula".into()));
+                self.title = "Tabula".into();
+            }
+            let p = ctx.layer_painter(egui::LayerId::background());
+            if window_rounding(ctx) > 0.0 {
+                p.rect_stroke(ctx.screen_rect().shrink(0.5), window_rounding(ctx), Stroke::new(1.0_f32, pal.border_hi));
+            }
+            resize_edges(ctx);
+            return;
+        }
+        if let Some(path) = self.open_on_start.take() {
+            self.open_path(ctx, &path);
+        }
+        self.auto_lock(ctx);
 
         for ws in &mut self.workspaces {
             if let Some(st) = ws.poll() {
@@ -699,6 +733,9 @@ impl eframe::App for App {
         self.run_cmds(ctx, cmds);
         self.dialogs(ctx, &pal);
         self.finder_ui(ctx, &pal);
+        if std::mem::take(&mut self.lock_requested) {
+            self.lock_now();
+        }
         resize_edges(ctx);
     }
 

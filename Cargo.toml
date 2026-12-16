@@ -1,6 +1,6 @@
 [package]
 name = "tabula"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "A fast native database client for SQL, NoSQL and analytics engines"
 license = "MIT"
@@ -24,6 +24,11 @@ hmac = "0.12"
 sha2 = "0.10"
 rsa = { version = "0.9", default-features = false, features = ["std", "pem", "sha2"] }
 base64 = "0.22"
+# Master password: Argon2id turns it into an AES-256-GCM key that seals the saved connections.
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"] }
+getrandom = "0.3"
+zeroize = "1"
 # Engines with large native clients are optional; all are on by default.
 duckdb = { version = "1", features = ["bundled"], optional = true }
 tiberius = { version = "0.12", default-features = false, features = ["tds73", "native-tls", "winauth"], optional = true }

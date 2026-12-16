@@ -3,16 +3,22 @@
 // executable (portable mode) takes precedence, and TABULA_HOME overrides everything.
 // Passwords, tokens and URIs with credentials are not written to that file: they go to the OS
 // credential store (Windows Credential Manager, macOS Keychain, Secret Service on Linux), one
-// entry per connection. Only when no credential store is reachable do they stay in the file.
+// entry per connection. Only when no credential store is reachable do they stay in the file,
+// and the interface says so.
+// With a master password set (see `lock`), the whole connection list is sealed into the file
+// instead and the credential store is not used; the settings stay readable.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::db::{self, Cell, TableKind};
 use crate::driver::{ConnConfig, Driver, FieldKey, SslPref};
+use crate::lock::{Sealed, Vault};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -26,6 +32,8 @@ pub struct Settings {
     pub sidebar_width: f32,
     /// The sidebar is folded away (Ctrl+B); the content card takes the whole window.
     pub sidebar_hidden: bool,
+    /// With a master password: lock after this many idle minutes (0 = never).
+    pub auto_lock: u32,
 }
 
 impl Default for Settings {
@@ -39,11 +47,14 @@ impl Default for Settings {
             show_views: true,
             sidebar_width: crate::theme::SIDEBAR_WIDTH_DEFAULT,
             sidebar_hidden: false,
+            auto_lock: 15,
         }
     }
 }
 
 pub const PAGE_SIZES: [usize; 5] = [100, 200, 300, 500, 1000];
+/// Idle minutes before an automatic lock; 0 is "never".
+pub const AUTO_LOCK: [u32; 5] = [0, 5, 15, 30, 60];
 
 impl Settings {
     pub fn clamp(&mut self) {
@@ -55,19 +66,73 @@ impl Settings {
             self.page_size = 300;
         }
         self.sidebar_width = self.sidebar_width.clamp(200.0, 480.0);
+        if !AUTO_LOCK.contains(&self.auto_lock) {
+            self.auto_lock = 15;
+        }
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug, Default)]
 pub struct Saved {
+    /// Empty while locked.
     pub connections: Vec<ConnConfig>,
     pub settings: Settings,
+    pub lock: Lock,
+}
+
+/// The master password's state.
+#[derive(Clone, Debug, Default)]
+pub enum Lock {
+    /// No master password: secrets live in the OS credential store.
+    #[default]
+    Off,
+    /// Set, and not entered yet: the connections are still sealed.
+    Locked(Sealed),
+    /// Entered: the connections are open and every save seals them again with this data key.
+    Unlocked(Vault),
 }
 
 impl Saved {
     pub fn next_id(&self) -> u64 {
         self.connections.iter().map(|c| c.id).max().unwrap_or(0) + 1
+    }
+
+    pub fn locked(&self) -> bool {
+        matches!(self.lock, Lock::Locked(_))
+    }
+
+    /// A master password is set.
+    pub fn protected(&self) -> bool {
+        !matches!(self.lock, Lock::Off)
+    }
+}
+
+/// connections.json as written. `sealed` replaces `connections` under a master password.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct OnDisk {
+    connections: Vec<ConnConfig>,
+    settings: Settings,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sealed: Option<Sealed>,
+}
+
+/// Set when the last save had to leave secrets in the file (no credential store reachable).
+static SECRETS_IN_FILE: AtomicBool = AtomicBool::new(false);
+
+/// Some passwords or tokens are sitting unencrypted in connections.json.
+pub fn secrets_in_file() -> bool {
+    SECRETS_IN_FILE.load(Ordering::Relaxed)
+}
+
+/// The credential store's name on this system, for the interface.
+pub fn credential_store_name() -> &'static str {
+    if cfg!(windows) {
+        "Windows Credential Manager"
+    } else if cfg!(target_os = "macos") {
+        "the macOS Keychain"
+    } else {
+        "the system keyring (Secret Service)"
     }
 }
 
@@ -97,52 +162,196 @@ fn portable_dir() -> Option<PathBuf> {
     dir.is_dir().then_some(dir)
 }
 
-fn file() -> PathBuf {
-    data_dir().join("connections.json")
+pub fn load() -> Saved {
+    load_in(&data_dir())
 }
 
-pub fn load() -> Saved {
-    let mut saved: Saved =
-        std::fs::read_to_string(file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+fn load_in(dir: &Path) -> Saved {
+    let path = dir.join("connections.json");
+    let disk: OnDisk = match std::fs::read_to_string(&path) {
+        Err(_) => OnDisk::default(),
+        Ok(text) => serde_json::from_str(&text).unwrap_or_else(|_| {
+            // Never save over a file we cannot read (it may hold sealed connections): set it aside.
+            let _ = std::fs::rename(&path, dir.join("connections.unreadable.json"));
+            OnDisk::default()
+        }),
+    };
+    let mut saved = Saved { connections: disk.connections, settings: disk.settings, lock: Lock::Off };
     saved.settings.clamp();
+    if let Some(sealed) = disk.sealed {
+        saved.connections.clear();
+        saved.lock = Lock::Locked(sealed);
+        return saved;
+    }
     let mut legacy = false;
     for c in &mut saved.connections {
         let found = Secrets::take(c);
         if !found.is_empty() {
-            // Written by a version that kept secrets in the file: put them back and migrate below.
+            // Written by a version (or a save) that kept secrets in the file: migrate below.
             found.put(c);
             legacy = true;
-        } else if let Some(s) = vault::read(c.id) {
+        } else if let Some(s) = vault::read(dir, c.id) {
             s.put(c);
         }
     }
     if legacy {
-        let _ = save(&saved);
+        let _ = save_in(dir, &saved);
     }
     saved
 }
 
 pub fn save(saved: &Saved) -> Result<(), String> {
-    let dir = data_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let mut on_disk = saved.clone();
-    for c in &mut on_disk.connections {
-        let secrets = Secrets::take(c);
-        if !vault::write(c.id, &secrets) {
-            secrets.put(c); // no credential store: keep them in the file rather than lose them
-        }
-    }
-    let json = serde_json::to_string_pretty(&on_disk).map_err(|e| e.to_string())?;
-    // Write then rename so a crash never leaves half a file behind.
-    let tmp = dir.join("connections.json.tmp");
-    std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, file()).map_err(|e| e.to_string())
+    save_in(&data_dir(), saved)
 }
 
-/// Remove a deleted connection's secrets from the credential store.
-pub fn forget(id: u64) {
-    vault::write(id, &Secrets::default());
+fn save_in(dir: &Path, saved: &Saved) -> Result<(), String> {
+    let mut disk = OnDisk { settings: saved.settings.clone(), ..Default::default() };
+    let mut in_file = false;
+    match &saved.lock {
+        Lock::Locked(sealed) => disk.sealed = Some(sealed.clone()),
+        Lock::Unlocked(vault) => disk.sealed = Some(seal_connections(vault, &saved.connections)?),
+        Lock::Off => {
+            disk.connections = saved.connections.clone();
+            for c in &mut disk.connections {
+                let secrets = Secrets::take(c);
+                if !vault::write(dir, c.id, &secrets) {
+                    // No credential store: keep them in the file rather than lose them.
+                    secrets.put(c);
+                    in_file = true;
+                }
+            }
+        }
+    }
+    write_disk(dir, &disk)?;
+    SECRETS_IN_FILE.store(in_file, Ordering::Relaxed);
+    Ok(())
 }
+
+fn seal_connections(vault: &Vault, connections: &[ConnConfig]) -> Result<Sealed, String> {
+    let plain = Zeroizing::new(serde_json::to_vec(connections).map_err(|e| e.to_string())?);
+    vault.seal(&plain)
+}
+
+fn write_disk(dir: &Path, disk: &OnDisk) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let json = Zeroizing::new(serde_json::to_string_pretty(disk).map_err(|e| e.to_string())?);
+    // Write then rename so a crash never leaves half a file behind.
+    let tmp = dir.join("connections.json.tmp");
+    write_private(&tmp, json.as_bytes()).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, dir.join("connections.json")).map_err(|e| e.to_string())
+}
+
+/// Readable by the owner only on Unix (the default umask leaves files world-readable). On
+/// Windows the per-user AppData folder already keeps other accounts out.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f =
+            std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+        // `mode` only applies to a new file; tighten one left over from an older version too.
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        f.write_all(bytes)?;
+        f.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes)
+    }
+}
+
+/// Open the sealed connections with the data key (from the master password or recovery key).
+pub fn unlock(saved: &mut Saved, vault: Vault) -> Result<(), String> {
+    let Lock::Locked(sealed) = &saved.lock else { return Ok(()) };
+    let plain = vault.open(sealed)?;
+    let connections: Vec<ConnConfig> = serde_json::from_slice(&plain)
+        .map_err(|e| format!("The decrypted connections could not be read: {}", e))?;
+    saved.connections = connections;
+    saved.lock = Lock::Unlocked(vault);
+    Ok(())
+}
+
+/// Seal the connections and drop them, and the key, until the next unlock.
+pub fn lock_now(saved: &mut Saved) -> Result<(), String> {
+    lock_in(&data_dir(), saved)
+}
+
+fn lock_in(dir: &Path, saved: &mut Saved) -> Result<(), String> {
+    let Lock::Unlocked(vault) = &saved.lock else { return Ok(()) };
+    let sealed = seal_connections(vault, &saved.connections)?;
+    write_disk(dir, &OnDisk { settings: saved.settings.clone(), sealed: Some(sealed.clone()), ..Default::default() })?;
+    saved.connections.clear();
+    saved.lock = Lock::Locked(sealed);
+    Ok(())
+}
+
+/// The open vault, to check a typed password against it or rewrap its key.
+pub fn master(saved: &Saved) -> Option<&Vault> {
+    match &saved.lock {
+        Lock::Unlocked(k) => Some(k),
+        _ => None,
+    }
+}
+
+/// Turn the master password on, or save a changed password or recovery key: the connections
+/// are sealed with `vault` from now on.
+pub fn set_master(saved: &mut Saved, vault: Vault) -> Result<(), String> {
+    set_master_in(&data_dir(), saved, vault)
+}
+
+fn set_master_in(dir: &Path, saved: &mut Saved, vault: Vault) -> Result<(), String> {
+    if saved.locked() {
+        return Err("Unlock Tabula first".into());
+    }
+    let was_off = !saved.protected();
+    let previous = std::mem::replace(&mut saved.lock, Lock::Unlocked(vault));
+    if let Err(e) = save_in(dir, saved) {
+        saved.lock = previous;
+        return Err(e);
+    }
+    if was_off {
+        // The sealed file holds the secrets now; take them out of the credential store.
+        for c in &saved.connections {
+            vault::write(dir, c.id, &Secrets::default());
+        }
+    }
+    Ok(())
+}
+
+/// Turn the master password off: the secrets go back to the credential store.
+pub fn remove_master(saved: &mut Saved) -> Result<(), String> {
+    if !matches!(saved.lock, Lock::Unlocked(_)) {
+        return Err("Unlock Tabula first".into());
+    }
+    let previous = std::mem::replace(&mut saved.lock, Lock::Off);
+    if let Err(e) = save(saved) {
+        saved.lock = previous;
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Where `reset` leaves the sealed file, in case the password comes back to mind.
+pub const LOCKED_BACKUP: &str = "connections.locked-backup.json";
+
+/// The master password is forgotten: start over with no connections. The sealed file is kept
+/// aside (still encrypted) rather than destroyed.
+pub fn reset(saved: &mut Saved) -> Result<(), String> {
+    let dir = data_dir();
+    let _ = std::fs::copy(dir.join("connections.json"), dir.join(LOCKED_BACKUP));
+    saved.connections.clear();
+    saved.lock = Lock::Off;
+    save_in(&dir, saved)
+}
+
+/// Remove a deleted connection's secrets from the credential store. False when that failed.
+pub fn forget(id: u64) -> bool {
+    vault::write(&data_dir(), id, &Secrets::default())
+}
+
+/// Engine settings that are secret whichever engine holds them.
+const SECRET_PARAMS: [&str; 5] = ["uri", "token", "api_key", "secret_key", "session_token"];
 
 /// The secret parts of a connection.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -157,8 +366,9 @@ struct Secrets {
 }
 
 impl Secrets {
-    /// Move the secrets out of `c`: the password, every engine field marked secret, and a
-    /// MongoDB URI (which usually carries credentials).
+    /// Move the secrets out of `c`: the password, every engine field marked secret, and the
+    /// keys that are secret for any engine (a pasted URL can leave a `token` on an engine that
+    /// has no such field), including a MongoDB URI, which usually carries credentials.
     fn take(c: &mut ConnConfig) -> Secrets {
         let mut keys: Vec<&str> = c
             .driver
@@ -169,7 +379,9 @@ impl Secrets {
                 _ => None,
             })
             .collect();
-        keys.push("uri");
+        keys.extend(SECRET_PARAMS);
+        keys.sort_unstable();
+        keys.dedup();
         let params = keys.into_iter().filter_map(|k| c.params.remove(k).map(|v| (k.to_string(), v))).collect();
         let ssh = c.ssh.as_mut().map(|s| std::mem::take(&mut s.password)).unwrap_or_default();
         Secrets { password: std::mem::take(&mut c.password), params, ssh }
@@ -192,43 +404,115 @@ impl Secrets {
 
 /// One credential-store entry per connection, keyed by the data folder so separate
 /// `TABULA_HOME`s never share secrets. Writes are skipped when nothing changed.
+/// Windows caps one credential at 2,560 bytes of UTF-16; longer secrets (an AWS session token
+/// can come close on its own) are split over extra entries `…#id.1`, `…#id.2`, and the main
+/// entry then only says how many parts there are.
 mod vault {
     use super::*;
 
-    pub(super) static WRITTEN: Mutex<Option<HashMap<u64, Secrets>>> = Mutex::new(None);
+    pub(super) static WRITTEN: Mutex<Option<HashMap<(PathBuf, u64), Secrets>>> = Mutex::new(None);
 
-    fn entry(id: u64) -> Option<keyring::Entry> {
-        keyring::Entry::new("Tabula", &format!("{}#{}", data_dir().display(), id)).ok()
+    /// UTF-16 units per entry, under the Windows limit of 1,280.
+    const PART: usize = 1200;
+    const PARTS: &str = "\u{1}tabula-parts:";
+    /// Leftover parts deleted after a shorter write; more than any real secret needs.
+    const MAX_PARTS: usize = 64;
+
+    fn entry(dir: &Path, id: u64, part: usize) -> Option<keyring::Entry> {
+        let user = match part {
+            0 => format!("{}#{}", dir.display(), id),
+            n => format!("{}#{}.{}", dir.display(), id, n),
+        };
+        keyring::Entry::new("Tabula", &user).ok()
     }
 
-    pub(super) fn read(id: u64) -> Option<Secrets> {
-        let text = entry(id)?.get_password().ok()?;
+    fn cached(dir: &Path, id: u64, s: &Secrets) -> bool {
+        WRITTEN
+            .lock()
+            .ok()
+            .and_then(|w| w.as_ref().map(|m| m.get(&(dir.to_path_buf(), id)) == Some(s)))
+            .unwrap_or(false)
+    }
+
+    pub(super) fn read(dir: &Path, id: u64) -> Option<Secrets> {
+        let main = entry(dir, id, 0)?.get_password().ok()?;
+        let text = match main.strip_prefix(PARTS) {
+            Some(n) => {
+                let n: usize = n.parse().ok()?;
+                (1..=n.min(MAX_PARTS)).map(|i| entry(dir, id, i)?.get_password().ok()).collect::<Option<String>>()?
+            }
+            None => main,
+        };
+        let text = Zeroizing::new(text);
         let s: Secrets = serde_json::from_str(&text).ok()?;
-        remember(id, &s);
+        remember(dir, id, &s);
         Some(s)
     }
 
+    /// Split on UTF-16 length, never inside a character.
+    fn split(text: &str) -> Vec<String> {
+        let mut parts = vec![String::new()];
+        let mut units = 0;
+        for ch in text.chars() {
+            if units + ch.len_utf16() > PART {
+                parts.push(String::new());
+                units = 0;
+            }
+            units += ch.len_utf16();
+            parts.last_mut().expect("never empty").push(ch);
+        }
+        parts
+    }
+
+    /// Delete the parts after `keep`, stopping at the first that is not there.
+    fn delete_parts_after(dir: &Path, id: u64, keep: usize) -> bool {
+        for i in keep + 1..=MAX_PARTS {
+            let Some(e) = entry(dir, id, i) else { return false };
+            match e.delete_credential() {
+                Ok(()) => {}
+                Err(keyring::Error::NoEntry) => return true,
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
     /// Store (or, when empty, delete) the secrets. False when the credential store failed.
-    pub(super) fn write(id: u64, s: &Secrets) -> bool {
-        if WRITTEN.lock().ok().and_then(|w| w.as_ref().map(|m| m.get(&id) == Some(s))).unwrap_or(false) {
+    pub(super) fn write(dir: &Path, id: u64, s: &Secrets) -> bool {
+        if cached(dir, id, s) {
             return true;
         }
-        let Some(e) = entry(id) else { return s.is_empty() };
+        let Some(main) = entry(dir, id, 0) else { return s.is_empty() };
         let ok = if s.is_empty() {
-            matches!(e.delete_credential(), Ok(()) | Err(keyring::Error::NoEntry))
+            matches!(main.delete_credential(), Ok(()) | Err(keyring::Error::NoEntry))
+                && delete_parts_after(dir, id, 0)
         } else {
-            serde_json::to_string(s).ok().is_some_and(|text| e.set_password(&text).is_ok())
+            let Ok(text) = serde_json::to_string(s).map(Zeroizing::new) else { return false };
+            let parts = split(&text);
+            if parts.len() == 1 {
+                main.set_password(&text).is_ok() && delete_parts_after(dir, id, 0)
+            } else {
+                // Parts first, then the main entry that points at them.
+                parts.iter().enumerate().all(|(i, p)| entry(dir, id, i + 1).is_some_and(|e| e.set_password(p).is_ok()))
+                    && main.set_password(&format!("{}{}", PARTS, parts.len())).is_ok()
+                    && delete_parts_after(dir, id, parts.len())
+            }
         };
         if ok {
-            remember(id, s);
+            remember(dir, id, s);
         }
         ok
     }
 
-    fn remember(id: u64, s: &Secrets) {
+    fn remember(dir: &Path, id: u64, s: &Secrets) {
         if let Ok(mut w) = WRITTEN.lock() {
-            w.get_or_insert_with(HashMap::new).insert(id, s.clone());
+            w.get_or_insert_with(HashMap::new).insert((dir.to_path_buf(), id), s.clone());
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn split_for_test(text: &str) -> Vec<String> {
+        split(text)
     }
 }
 
@@ -370,20 +654,116 @@ mod secret_tests {
     }
 
     #[test]
-    #[ignore = "writes to the real OS credential store (under a temporary TABULA_HOME)"]
+    fn tokens_are_secret_on_any_engine() {
+        // `postgres://…?token=…` leaves a token on an engine with no token field.
+        let mut c = ConnConfig::new(4, Driver::Postgres);
+        c.params.insert("token".into(), "tok".into());
+        c.params.insert("session_token".into(), "st".into());
+        let s = Secrets::take(&mut c);
+        assert!(c.params.is_empty());
+        assert_eq!(s.params.len(), 2);
+    }
+
+    #[test]
+    fn long_secrets_split_under_the_windows_limit() {
+        let text = format!("{}€{}", "a".repeat(1199), "b".repeat(1500));
+        let parts = vault::split_for_test(&text);
+        assert_eq!(parts.concat(), text);
+        assert!(parts.len() == 3 && parts.iter().all(|p| p.encode_utf16().count() <= 1200));
+        assert_eq!(vault::split_for_test("short"), vec!["short".to_string()]);
+    }
+
+    fn temp_home(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tabula-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    // The real cost is slow in a debug build; the flow is what is under test here.
+    fn quick_vault(pw: &str) -> (Vault, zeroize::Zeroizing<String>) {
+        crate::lock::create_with(pw, crate::lock::tests::QUICK).unwrap()
+    }
+
+    #[test]
+    fn master_password_seals_everything() {
+        let dir = temp_home("sealed");
+        let mut c = ConnConfig::new(1, Driver::Postgres);
+        c.name = "Billing prod".into();
+        c.host = "billing.internal".into();
+        c.password = "pg-pass".into();
+        c.params.insert("token".into(), "tok-123".into());
+        let (vault, code) = quick_vault("hunter22");
+        let mut saved = Saved { lock: Lock::Unlocked(vault), ..Default::default() };
+        saved.connections.push(c.clone());
+        saved.settings.dark = false;
+        save_in(&dir, &saved).unwrap();
+
+        let text = std::fs::read_to_string(dir.join("connections.json")).unwrap();
+        for leak in ["Billing prod", "billing.internal", "pg-pass", "tok-123"] {
+            assert!(!text.contains(leak), "{} is readable in the file", leak);
+        }
+        assert!(!secrets_in_file());
+
+        let mut back = load_in(&dir);
+        assert!(back.locked() && back.connections.is_empty());
+        assert!(!back.settings.dark, "settings stay readable while locked");
+        let Lock::Locked(sealed) = back.lock.clone() else { unreachable!() };
+        assert!(crate::lock::open_with_password(&sealed, "wrong one").is_err());
+        assert!(back.locked());
+        unlock(&mut back, crate::lock::open_with_password(&sealed, "hunter22").unwrap()).unwrap();
+        assert_eq!(back.connections, vec![c]);
+
+        // Saving while locked keeps the sealed data instead of an empty list.
+        lock_in(&dir, &mut back).unwrap();
+        assert!(back.locked() && back.connections.is_empty());
+        save_in(&dir, &back).unwrap();
+        let mut again = load_in(&dir);
+        let Lock::Locked(sealed) = again.lock.clone() else { panic!("not sealed") };
+        // The recovery key opens it too.
+        unlock(&mut again, crate::lock::open_with_recovery(&sealed, &code).unwrap()).unwrap();
+        assert_eq!(again.connections.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreadable_file_is_set_aside_not_overwritten() {
+        let dir = temp_home("unreadable");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("connections.json"), "{ not json").unwrap();
+        let saved = load_in(&dir);
+        assert!(saved.connections.is_empty() && !saved.protected());
+        assert!(dir.join("connections.unreadable.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_home("perms");
+        save_in(&dir, &Saved { lock: Lock::Unlocked(quick_vault("hunter22").0), ..Default::default() }).unwrap();
+        let mode = std::fs::metadata(dir.join("connections.json")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "writes to the real OS credential store (under a temporary folder)"]
     fn live_credential_store_roundtrip() {
-        let home = std::env::temp_dir().join(format!("tabula-vault-test-{}", std::process::id()));
-        std::env::set_var("TABULA_HOME", &home);
-        let mut c = ConnConfig::new(9, Driver::Postgres);
+        let home = temp_home("vault-test");
+        let mut c = ConnConfig::new(9, Driver::DynamoDb);
         c.password = "s3cret-value".into();
-        save(&Saved { connections: vec![c], ..Default::default() }).unwrap();
+        // Longer than one Windows credential holds.
+        c.params.insert("session_token".into(), "t".repeat(3000));
+        save_in(&home, &Saved { connections: vec![c.clone()], ..Default::default() }).unwrap();
+        assert!(!secrets_in_file());
         let file_text = std::fs::read_to_string(home.join("connections.json")).unwrap();
         assert!(!file_text.contains("s3cret-value"), "password leaked into the file");
         *vault::WRITTEN.lock().unwrap() = None; // force a real read
-        assert_eq!(load().connections[0].password, "s3cret-value");
-        forget(9);
+        assert_eq!(load_in(&home).connections[0], c);
+        assert!(vault::write(&home, 9, &Secrets::default()));
         *vault::WRITTEN.lock().unwrap() = None;
-        assert!(load().connections[0].password.is_empty());
+        assert!(load_in(&home).connections[0].password.is_empty());
         let _ = std::fs::remove_dir_all(&home);
     }
 }
