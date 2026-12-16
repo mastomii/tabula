@@ -143,16 +143,21 @@ How the non-SQL engines appear:
 
 ## Download
 
-Get both from the [latest release](../../releases/latest).
+Get them from the [latest release](../../releases/latest).
 
 | File | What it is |
 | --- | --- |
 | `tabula-0.2.0-setup.exe` | Installer for Windows 10 and 11 (x64). Installs for your user without asking for admin, adds a Start menu entry and can open `.sqlite` and `.duckdb` files. |
 | `tabula-0.2.0-windows-x64-portable.zip` | Portable build. Unzip anywhere and run `tabula.exe`. Connections and settings stay in the `data` folder beside it. |
+| `tabula-0.2.0-macos-universal.dmg` | macOS 11 or later, Apple silicon and Intel. Drag Tabula to Applications. |
+| `tabula-0.2.0-macos-universal.zip` | The same app, zipped. |
+| `tabula-0.2.0-linux-x86_64.tar.gz` | Linux on x86_64, glibc 2.35 or later (Ubuntu 22.04, Debian 12, Fedora 36 and newer). Unpack and run `./install.sh` to add it to your applications menu. |
+| `tabula-0.2.0-linux-aarch64.tar.gz` | The same for 64-bit ARM. |
 
-Windows SmartScreen may warn about an unrecognized app because the files are not code-signed yet.
-Choose **More info → Run anyway**. `SHA256SUMS.txt` on the release page lists checksums for both files.
-On macOS and Linux, [build from source](#building-from-source).
+The files are not code-signed yet. On Windows, SmartScreen may warn about an unrecognized app:
+choose **More info → Run anyway**. On macOS, the first launch is blocked: right-click Tabula, choose
+**Open**, then **Open** again (or use **System Settings → Privacy & Security → Open Anyway**).
+`SHA256SUMS.txt` on the release page lists checksums for every file.
 
 <br />
 
@@ -225,7 +230,7 @@ embedded).
 **Linux** needs the usual windowing and keyring development packages. On Debian or Ubuntu:
 
 ```sh
-sudo apt install libxkbcommon-dev libgl1-mesa-dev libgtk-3-dev libdbus-1-dev pkg-config
+sudo apt install libxkbcommon-dev libgl1-mesa-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libdbus-1-dev libssl-dev pkg-config
 ```
 
 **Optional engines.** Engines with heavy client libraries are Cargo features, all on by default:
