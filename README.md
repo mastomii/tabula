@@ -147,12 +147,12 @@ Get them from the [latest release](../../releases/latest).
 
 | File | What it is |
 | --- | --- |
-| `tabula-0.2.0-setup.exe` | Installer for Windows 10 and 11 (x64). Installs for your user without asking for admin, adds a Start menu entry and can open `.sqlite` and `.duckdb` files. |
-| `tabula-0.2.0-windows-x64-portable.zip` | Portable build. Unzip anywhere and run `tabula.exe`. Connections and settings stay in the `data` folder beside it. |
-| `tabula-0.2.0-macos-universal.dmg` | macOS 11 or later, Apple silicon and Intel. Drag Tabula to Applications. |
-| `tabula-0.2.0-macos-universal.zip` | The same app, zipped. |
-| `tabula-0.2.0-linux-x86_64.tar.gz` | Linux on x86_64, glibc 2.35 or later (Ubuntu 22.04, Debian 12, Fedora 36 and newer). Unpack and run `./install.sh` to add it to your applications menu. |
-| `tabula-0.2.0-linux-aarch64.tar.gz` | The same for 64-bit ARM. |
+| `tabula-0.3.0-setup.exe` | Installer for Windows 10 and 11 (x64). Installs for your user without asking for admin, adds a Start menu entry and can open `.sqlite` and `.duckdb` files. |
+| `tabula-0.3.0-windows-x64-portable.zip` | Portable build. Unzip anywhere and run `tabula.exe`. Connections and settings stay in the `data` folder beside it. |
+| `tabula-0.3.0-macos-universal.dmg` | macOS 11 or later, Apple silicon and Intel. Drag Tabula to Applications. |
+| `tabula-0.3.0-macos-universal.zip` | The same app, zipped. |
+| `tabula-0.3.0-linux-x86_64.tar.gz` | Linux on x86_64, glibc 2.35 or later (Ubuntu 22.04, Debian 12, Fedora 36 and newer). Unpack and run `./install.sh` to add it to your applications menu. |
+| `tabula-0.3.0-linux-aarch64.tar.gz` | The same for 64-bit ARM. |
 
 The files are not code-signed yet. On Windows, SmartScreen may warn about an unrecognized app:
 choose **More info → Run anyway**. On macOS, the first launch is blocked: right-click Tabula, choose
