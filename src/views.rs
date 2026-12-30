@@ -895,7 +895,10 @@ pub(crate) fn query_view(
                 ui.add_enabled_ui(!tab.running, |ui| {
                     let (a, b) = tab.cursor;
                     let label = if a != b { "▶ Run selection" } else { "▶ Run current" };
-                    if accent_button(ui, pal, label).on_hover_text("Ctrl+Enter").clicked() {
+                    if accent_button(ui, pal, label)
+                        .on_hover_text(format!("{} · Ctrl+Enter", driver.language()))
+                        .clicked()
+                    {
                         cmds.push(Cmd::Run(id, false));
                     }
                     if soft_button(ui, pal, "Run all").on_hover_text("Ctrl+Shift+Enter").clicked() {
@@ -915,14 +918,6 @@ pub(crate) fn query_view(
                             ));
                         }
                     }
-                    ui.label(
-                        RichText::new(format!(
-                            "{} · Ctrl+Enter runs the statement under the cursor",
-                            driver.language()
-                        ))
-                        .small()
-                        .color(pal.faint),
-                    );
                 });
             });
         });
