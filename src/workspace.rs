@@ -531,6 +531,13 @@ impl Workspace {
                             tab.navigation_blocked = true;
                             continue;
                         }
+                        if rows.rows.is_empty() && tab.offset > 0 {
+                            if let Some(count) = total.filter(|&n| n <= tab.offset as u64) {
+                                tab.offset = count.saturating_sub(1) as usize / tab.page_size * tab.page_size;
+                                self.load_page(id);
+                                continue;
+                            }
+                        }
                         status = Some(format!("{} · {} rows · {:.1} ms", tab.title, rows.rows.len(), rows.elapsed_ms));
                         tab.page = Some(rows);
                         tab.total = total;
@@ -992,6 +999,16 @@ mod flow_tests {
         wait(&mut ws, |w| !w.busy());
         let tab = ws.tab(id).unwrap();
         assert!(!tab.navigation_blocked);
+        assert_eq!(tab.page.as_ref().unwrap().rows[0][0], Cell::Int(1));
+
+        ws.go_page(id, 1);
+        wait(&mut ws, |w| !w.busy());
+        ws.tab_mut(id).unwrap().edits.deleted.insert(0);
+        ws.apply(id, ws.commit_statements(id).unwrap());
+        wait(&mut ws, |w| !w.busy());
+        let tab = ws.tab(id).unwrap();
+        assert_eq!(tab.offset, 0);
+        assert_eq!(tab.total, Some(1));
         assert_eq!(tab.page.as_ref().unwrap().rows[0][0], Cell::Int(1));
     }
 
