@@ -538,6 +538,14 @@ impl App {
             cmds.push(Cmd::ToggleSidebar);
         }
         if self.ws().is_some() {
+            if let Some(tab) = self.ws().and_then(|w| w.active_tab()).filter(|t| t.is_query()) {
+                if self.finder.is_none() && !ctx.memory(|m| m.any_popup_open()) {
+                    let all = pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::Enter);
+                    if all || pressed(Modifiers::COMMAND, Key::Enter) {
+                        cmds.push(Cmd::Run(tab.id, all));
+                    }
+                }
+            }
             if pressed(Modifiers::COMMAND, Key::T) {
                 cmds.push(Cmd::NewQuery(String::new()));
             }
@@ -800,6 +808,37 @@ impl eframe::App for App {
             let _ = store::save(&self.saved);
         }
     }
+}
+
+#[test]
+fn query_shortcuts_respect_modals() {
+    let ctx = egui::Context::default();
+    let mut app = App::default();
+    let mut cfg = ConnConfig::new(1, Driver::Sqlite);
+    cfg.path = ":memory:".into();
+    app.workspaces.push(Workspace::open(cfg, &ctx, 300));
+    app.current = Some(0);
+    app.workspaces[0].new_query("SELECT 1");
+    let run = |app: &mut App| {
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        });
+        ctx.begin_pass(input);
+        let cmds = app.shortcuts(&ctx);
+        let _ = ctx.end_pass();
+        cmds.iter().any(|c| matches!(c, Cmd::Run(_, false)))
+    };
+    assert!(run(&mut app));
+    app.dialog = Some(Dialog::Message("Test".into(), String::new()));
+    assert!(!run(&mut app));
+    app.dialog = None;
+    app.finder = Some(Finder { query: String::new(), sel: 0, focus: true });
+    assert!(!run(&mut app));
 }
 
 #[test]

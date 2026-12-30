@@ -887,14 +887,6 @@ pub(crate) fn query_view(
     let tab = &mut ws.tabs[ti];
     let id = tab.id;
 
-    if !ui.ctx().memory(|m| m.any_popup_open()) {
-        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Enter)) {
-            cmds.push(Cmd::Run(id, true));
-        } else if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter)) {
-            cmds.push(Cmd::Run(id, false));
-        }
-    }
-
     egui::TopBottomPanel::top(egui::Id::new(("q-tool", id)))
         .frame(egui::Frame::none().inner_margin(egui::Margin { left: PAGE_X, right: PAGE_X, top: 16.0, bottom: 12.0 }))
         .show_separator_line(false)
