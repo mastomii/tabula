@@ -208,8 +208,15 @@ pub(crate) fn driver_picker(ui: &mut egui::Ui, pal: &Palette, d: &mut ConnDraft)
     ui.add_space(16.0);
     url_import(ui, pal, d, false);
     ui.add_space(8.0);
-    const TILE: egui::Vec2 = egui::vec2(98.0, 72.0);
     const GAP: f32 = 8.0;
+    let size = (egui::TextStyle::Button.resolve(ui.style()).size - 1.0).max(12.0);
+    let font = egui::FontId::proportional(size);
+    let min_width = Driver::ALL
+        .iter()
+        .map(|d| ui.painter().layout_no_wrap(d.label().into(), font.clone(), pal.text).size().x + 12.0)
+        .fold(98.0, f32::max);
+    let columns = (((ui.available_width() + GAP) / (min_width + GAP)).floor() as usize).clamp(1, 6);
+    let tile_size = egui::vec2((ui.available_width() + GAP) / columns as f32 - GAP, 72.0 + (size - 12.0) * 2.5);
     let mut chosen = None;
     let shown = motion::since_shown(ui.ctx(), egui::Id::new("driver-picker"));
     egui::ScrollArea::vertical().max_height(ui.ctx().screen_rect().height() - 250.0).auto_shrink([false, true]).show(
@@ -220,13 +227,19 @@ pub(crate) fn driver_picker(ui: &mut egui::Ui, pal: &Palette, d: &mut ConnDraft)
                 ui.label(RichText::new(cat.label()).size(12.0).color(pal.faint));
                 ui.add_space(8.0);
                 let drivers: Vec<Driver> = Driver::ALL.into_iter().filter(|x| x.category() == cat).collect();
-                for row in drivers.chunks(6) {
+                for row in drivers.chunks(columns) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = GAP;
                         for &drv in row {
                             let missing = engines::unavailable(drv);
                             let sense = if missing.is_some() { egui::Sense::hover() } else { egui::Sense::click() };
-                            let (slot, r) = ui.allocate_exact_size(TILE, sense);
+                            let (slot, r) = ui.allocate_exact_size(tile_size, sense);
+                            r.widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::WidgetType::Button, missing.is_none(), drv.label())
+                            });
+                            if r.gained_focus() {
+                                r.scroll_to_me(None);
+                            }
                             let current = drv == d.cfg.driver;
                             // Tiles rise in one after another, then lift a little under the pointer.
                             let order = Driver::ALL.iter().position(|x| *x == drv).unwrap_or(0);
@@ -250,13 +263,15 @@ pub(crate) fn driver_picker(ui: &mut egui::Ui, pal: &Palette, d: &mut ConnDraft)
                                     .as_shape(rect, 10.0),
                                 );
                             }
-                            tile.painter().rect(rect, 10.0, fill, Stroke::new(1.0_f32, stroke));
+                            let edge =
+                                if r.has_focus() { Stroke::new(2.0_f32, pal.accent) } else { Stroke::new(1.0_f32, stroke) };
+                            tile.painter().rect(rect, 10.0, fill, edge);
                             if let Some(feature) = missing {
                                 tile.painter().text(
                                     rect.center_bottom() - egui::vec2(0.0, 3.0),
                                     egui::Align2::CENTER_BOTTOM,
                                     "Unavailable",
-                                    egui::FontId::proportional(11.0),
+                                    egui::FontId::proportional(size - 1.0),
                                     pal.dim,
                                 );
                                 r.on_hover_text(engines::not_built(drv, feature));
@@ -268,7 +283,7 @@ pub(crate) fn driver_picker(ui: &mut egui::Ui, pal: &Palette, d: &mut ConnDraft)
                                     rect.center_top() + egui::vec2(0.0, 34.0),
                                     egui::Align2::CENTER_TOP,
                                     drv.label(),
-                                    egui::FontId::proportional(12.0),
+                                    font.clone(),
                                     pal.text,
                                 );
                                 continue;
@@ -278,15 +293,13 @@ pub(crate) fn driver_picker(ui: &mut egui::Ui, pal: &Palette, d: &mut ConnDraft)
                                 egui::vec2(30.0, 30.0),
                             );
                             icons::paint(&tile, pal, drv, icon);
-                            let mut job = egui::text::LayoutJob::simple(
-                                drv.label().to_string(),
-                                egui::FontId::proportional(12.0),
+                            tile.painter().text(
+                                rect.center_top() + egui::vec2(0.0, 41.0),
+                                egui::Align2::CENTER_TOP,
+                                drv.label(),
+                                font.clone(),
                                 pal.text,
-                                TILE.x - 12.0,
                             );
-                            job.halign = Align::Center;
-                            let galley = tile.fonts(|f| f.layout_job(job));
-                            tile.painter().galley(egui::pos2(rect.center().x, rect.top() + 41.0), galley, pal.text);
                             if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                                 chosen = Some(drv);
                             }
@@ -455,7 +468,7 @@ pub(crate) fn url_import(ui: &mut egui::Ui, pal: &Palette, d: &mut ConnDraft, ex
     ui.horizontal(|ui| {
         let r = ui.add(
             field(&mut d.url)
-                .hint_text("Paste a URL, e.g. postgres://user:password@host:5432/database")
+                .hint_text("postgres://user@host/db")
                 .desired_width(ui.available_width() - 84.0),
         );
         if std::mem::take(&mut d.focus_url) {
