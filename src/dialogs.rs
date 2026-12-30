@@ -455,8 +455,8 @@ fn update_connection(ws: &mut Workspace, cfg: &ConnConfig, ctx: &egui::Context) 
         if tab.has_edits() {
             return Err(format!("Commit or discard the changes in {} first.", tab.title));
         }
-        if !tab.sql.trim().is_empty() {
-            return Err(format!("Copy your SQL and close {} before changing the connection.", tab.title));
+        if tab.sql_dirty() {
+            return Err(format!("Save or discard the query in {} before changing the connection.", tab.title));
         }
     }
     *ws = Workspace::open(cfg.clone(), ctx, ws.page_size);
@@ -595,13 +595,22 @@ impl App {
             }
             Dialog::DiscardTab { conn, tab } => {
                 let (conn, tab) = (*conn, *tab);
+                let query = self.ws_index(conn).and_then(|i| self.workspaces[i].tab(tab)).filter(|t| t.is_query());
+                let mut save = false;
                 let mut close = false;
                 modal(ctx, pal, "discard", 420.0, |ui| {
-                    ui.label(RichText::new("Discard pending changes?").size(16.0).strong().color(pal.text));
-                    ui.add_space(6.0);
-                    ui.label(RichText::new("This tab has edits that were not committed.").color(pal.dim));
+                    if let Some(query) = query {
+                        ui.label(RichText::new(format!("Save changes to {}?", query.title)).size(16.0).strong().color(pal.text));
+                    } else {
+                        ui.label(RichText::new("Discard pending changes?").size(16.0).strong().color(pal.text));
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("This tab has edits that were not committed.").color(pal.dim));
+                    }
                     ui.add_space(14.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if query.is_some() {
+                            save = accent_button(ui, pal, "Save").clicked();
+                        }
                         if ui
                             .add(
                                 egui::Button::new(RichText::new("Discard").color(Color32::WHITE))
@@ -617,7 +626,7 @@ impl App {
                         }
                     });
                 });
-                if close {
+                if close || (save && self.save_sql(conn, tab, false)) {
                     keep = false;
                     if let Some(i) = self.ws_index(conn) {
                         let ws = &mut self.workspaces[i];

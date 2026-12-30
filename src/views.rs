@@ -68,7 +68,7 @@ pub(crate) fn tab_bar(ui: &mut egui::Ui, pal: &Palette, ws: &mut Workspace, side
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 for (i, tab) in ws.tabs.iter().enumerate() {
                                     let active = i == ws.active;
-                                    let dirty = !tab.edits.is_empty();
+                                    let dirty = !tab.edits.is_empty() || tab.sql_dirty();
                                     let glyph = match &tab.kind {
                                         TabKind::Query => "›_",
                                         TabKind::Table { rel: RelKind::View, .. } => "◫",
@@ -85,7 +85,10 @@ pub(crate) fn tab_bar(ui: &mut egui::Ui, pal: &Palette, ws: &mut Workspace, side
                                     );
                                     let w = w * (0.55 + 0.45 * grow);
                                     let (rect, r) = ui.allocate_exact_size(egui::vec2(w, 30.0), egui::Sense::click());
-                                    let r = hand(r);
+                                    let mut r = hand(r);
+                                    if let Some(file) = &tab.sql_file {
+                                        r = r.on_hover_text(file.path.display().to_string());
+                                    }
                                     ui.set_opacity(grow);
                                     let on = motion::toggle(ui.ctx(), r.id, active, motion::MEDIUM);
                                     let hot = motion::hover(ui, &r);
@@ -109,7 +112,7 @@ pub(crate) fn tab_bar(ui: &mut egui::Ui, pal: &Palette, ws: &mut Workspace, side
                                     );
                                     let clip = egui::Rect::from_min_max(
                                         rect.min,
-                                        egui::pos2(rect.right() - 26.0, rect.bottom()),
+                                        egui::pos2(rect.right() - if dirty { 36.0 } else { 26.0 }, rect.bottom()),
                                     );
                                     let title = ui.painter().with_clip_rect(clip).text(
                                         egui::pos2(rect.left() + 32.0, rect.center().y),
@@ -120,7 +123,7 @@ pub(crate) fn tab_bar(ui: &mut egui::Ui, pal: &Palette, ws: &mut Workspace, side
                                     );
                                     if dirty {
                                         ui.painter().circle_filled(
-                                            egui::pos2(title.right() + 7.0, rect.center().y),
+                                            egui::pos2(title.right().min(clip.right()) + 7.0, rect.center().y),
                                             3.0,
                                             pal.amber,
                                         );
@@ -945,7 +948,19 @@ pub(crate) fn query_view(
         .frame(egui::Frame::none().inner_margin(egui::Margin { left: PAGE_X, right: PAGE_X, top: 16.0, bottom: 12.0 }))
         .show_separator_line(false)
         .show_inside(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.menu_button("File", |ui| {
+                    if ui.button("Open SQL…    Ctrl+Shift+O").clicked() {
+                        cmds.push(Cmd::OpenSql);
+                        ui.close_menu();
+                    }
+                    for (label, save_as) in [("Save    Ctrl+S", false), ("Save as…    Ctrl+Shift+S", true)] {
+                        if ui.button(label).clicked() {
+                            cmds.push(Cmd::SaveSql { conn: ws.cfg.id, tab: id, save_as });
+                            ui.close_menu();
+                        }
+                    }
+                });
                 if let Some(script) = &tab.script {
                     let (status, cancel_hint) = script.status();
                     spinner(ui, pal, 16.0);

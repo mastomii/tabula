@@ -100,6 +100,7 @@ pub struct Tab {
     pub error: Option<String>,
     // query tabs
     pub sql: String,
+    pub sql_file: Option<crate::sqlfile::SqlFile>,
     pub cursor: (usize, usize),
     pub results: Vec<std::sync::Arc<ResultSet>>,
     pub shown: usize,
@@ -130,6 +131,7 @@ impl Tab {
             navigation_blocked: false,
             error: None,
             sql: String::new(),
+            sql_file: None,
             cursor: (0, 0),
             results: Vec::new(),
             shown: 0,

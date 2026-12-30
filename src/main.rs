@@ -15,6 +15,7 @@ mod lock;
 mod motion;
 mod png;
 mod settings;
+mod sqlfile;
 mod store;
 mod theme;
 mod update_package;
@@ -175,6 +176,8 @@ enum Cmd {
     Export(std::sync::Arc<ResultSet>, String),
     ExportAll(u64),
     NewQuery(String),
+    OpenSql,
+    SaveSql { conn: u64, tab: u64, save_as: bool },
     ImportUrl,
     Reconnect,
     EditConnection(u64),
@@ -290,12 +293,18 @@ impl App {
     /// Show the tab that needs attention, including on background connections.
     fn can_close_workspace(&mut self, i: usize) -> bool {
         let ws = &mut self.workspaces[i];
-        let Some(index) = ws.tabs.iter().position(|t| t.write_in_flight() || t.has_edits()) else { return true };
+        let Some(index) = ws.tabs.iter().position(|t| t.write_in_flight() || t.has_edits() || t.sql_dirty()) else {
+            return true;
+        };
         if self.dialog.is_none() {
             self.current = Some(i);
             ws.active = index;
             self.finder = None;
             let tab = &ws.tabs[index];
+            if tab.sql_dirty() && !tab.write_in_flight() {
+                self.dialog = Some(Dialog::DiscardTab { conn: ws.cfg.id, tab: tab.id });
+                return false;
+            }
             let message = if tab.write_in_flight() {
                 "Wait for the current operation to finish before closing."
             } else {
@@ -448,7 +457,7 @@ impl App {
                 tab.title.clone(),
                 "Wait for the current operation to finish before closing.".into(),
             ));
-        } else if tab.has_edits() {
+        } else if tab.has_edits() || tab.sql_dirty() {
             let (conn, tab) = (ws.cfg.id, tab.id);
             self.dialog = Some(Dialog::DiscardTab { conn, tab });
         } else {
@@ -464,6 +473,10 @@ impl App {
                 Cmd::Run(t, all) => self.request_run(t, all),
                 Cmd::Export(rs, name) => self.export_result(rs, name),
                 Cmd::ExportAll(id) => self.export_all(id),
+                Cmd::OpenSql => self.open_sql(),
+                Cmd::SaveSql { conn, tab, save_as } => {
+                    self.save_sql(conn, tab, save_as);
+                }
                 Cmd::NewQuery(sql) => {
                     if let Some(ws) = self.ws_mut() {
                         ws.new_query(&sql);
@@ -525,7 +538,9 @@ impl App {
         if pressed(Modifiers::COMMAND, Key::N) {
             cmds.push(Cmd::NewConnection);
         }
-        if pressed(Modifiers::COMMAND, Key::O) {
+        if self.ws().is_some() && pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::O) {
+            cmds.push(Cmd::OpenSql);
+        } else if pressed(Modifiers::COMMAND, Key::O) {
             cmds.push(Cmd::OpenFile);
         }
         if pressed(Modifiers::COMMAND, Key::B) {
@@ -550,9 +565,12 @@ impl App {
                     }
                 }
             }
-            if pressed(Modifiers::COMMAND, Key::S) {
-                if let Some(t) = self.ws().and_then(|w| w.active_tab()) {
-                    if !t.is_query() {
+            let save_as = pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::S);
+            if save_as || pressed(Modifiers::COMMAND, Key::S) {
+                if let Some((conn, t)) = self.ws().and_then(|w| w.active_tab().map(|t| (w.cfg.id, t))) {
+                    if t.is_query() {
+                        cmds.push(Cmd::SaveSql { conn, tab: t.id, save_as });
+                    } else if !save_as {
                         cmds.push(Cmd::Commit(t.id));
                     }
                 }
@@ -788,7 +806,7 @@ impl eframe::App for App {
         self.finder_ui(ctx, &pal);
         if self.shot.is_none() {
             let busy = self.export_job.is_some()
-                || self.workspaces.iter().any(|w| w.tabs.iter().any(|t| t.has_edits() || t.write_in_flight()));
+                || self.workspaces.iter().any(|w| w.tabs.iter().any(|t| t.has_edits() || t.write_in_flight() || t.sql_dirty()));
             self.updates.show(ctx, &pal, self.saved.settings.auto_update, busy);
         }
         if self.shot.is_none()
