@@ -23,6 +23,10 @@ pub fn connect(cfg: &ConnConfig) -> Result<Box<dyn Engine>, String> {
 }
 
 impl Engine for Sqlite {
+    fn interrupt_handle(&self) -> Option<rusqlite::InterruptHandle> {
+        Some(self.conn.get_interrupt_handle())
+    }
+
     fn version(&self) -> String {
         format!("{} {}", self.driver.short(), rusqlite::version())
     }

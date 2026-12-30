@@ -449,7 +449,7 @@ fn update_connection(ws: &mut Workspace, cfg: &ConnConfig, ctx: &egui::Context) 
         return Ok(());
     }
     for tab in &ws.tabs {
-        if tab.running || tab.loading {
+        if tab.script.is_some() || tab.loading {
             return Err(format!("Wait for {} to finish before changing the connection.", tab.title));
         }
         if tab.has_edits() {

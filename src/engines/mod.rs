@@ -28,6 +28,11 @@ pub mod ssh;
 pub(crate) mod util;
 
 pub trait Engine: Send {
+    /// Only local SQLite engines support an immediate interrupt.
+    fn interrupt_handle(&self) -> Option<rusqlite::InterruptHandle> {
+        None
+    }
+
     /// Engine name and server version, e.g. "PostgreSQL 16.2".
     fn version(&self) -> String;
 

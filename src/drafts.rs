@@ -211,5 +211,5 @@ fn locked_drafts_reopen_sql_without_running_and_never_replay_grid_changes() {
     assert_eq!(ws.cfg.id, 9);
     assert_eq!(ws.tabs.len(), 1);
     assert_eq!(ws.tabs[0].sql, "DELETE FROM notes");
-    assert!(!ws.tabs[0].running);
+    assert!(ws.tabs[0].script.is_none());
 }

@@ -3,6 +3,7 @@
 // freezes the window. The UI sends `Job`s and polls for `Reply`s.
 
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use std::collections::BTreeMap;
@@ -1479,6 +1480,49 @@ pub fn is_read_only(sql: &str) -> bool {
 
 // --- worker -------------------------------------------------------------------------------
 
+/// A fresh control for each script. Never share an interrupt with the next job on the connection.
+#[derive(Clone, Default)]
+pub struct ScriptControl(Arc<Mutex<ScriptState>>);
+
+#[derive(Default)]
+enum ScriptState {
+    #[default]
+    Queued,
+    Running(Option<rusqlite::InterruptHandle>),
+    CancelRequested,
+    Finished,
+}
+
+impl ScriptControl {
+    /// Current status and, while cancellation is possible, what it can stop.
+    pub fn status(&self) -> (&'static str, Option<&'static str>) {
+        match &*self.0.lock().unwrap() {
+            ScriptState::Queued => ("Queued", Some("Remove this query from the queue")),
+            ScriptState::Running(Some(_)) => ("Running…", Some("Interrupt SQLite and skip remaining statements")),
+            ScriptState::Running(None) => ("Running…", Some("Stop after the current statement finishes")),
+            ScriptState::CancelRequested => ("Cancel requested…", None),
+            ScriptState::Finished => ("Finishing…", None),
+        }
+    }
+
+    /// True if the request was still queued and can be detached from its tab immediately.
+    pub fn cancel(&self) -> bool {
+        let mut state = self.0.lock().unwrap();
+        let queued = matches!(*state, ScriptState::Queued);
+        match &*state {
+            ScriptState::Running(Some(handle)) => handle.interrupt(),
+            ScriptState::Finished | ScriptState::CancelRequested => return false,
+            _ => {}
+        }
+        *state = ScriptState::CancelRequested;
+        queued
+    }
+
+    fn canceled(&self) -> bool {
+        matches!(*self.0.lock().unwrap(), ScriptState::CancelRequested)
+    }
+}
+
 pub enum Job {
     Connect,
     Tables,
@@ -1492,6 +1536,7 @@ pub enum Job {
     /// Statements run one after another; stops at the first error.
     Script {
         statements: Vec<String>,
+        control: ScriptControl,
     },
     /// Statements run inside one transaction; rolled back on error.
     Apply {
@@ -1505,7 +1550,7 @@ pub enum Outcome {
     Tables(Vec<TableRef>),
     Info(TableInfo),
     Page { rows: ResultSet, total: Option<u64> },
-    Script { results: Vec<ResultSet>, error: Option<String> },
+    Script { results: Vec<ResultSet>, error: Option<String>, canceled: bool },
     Applied { affected: u64 },
     Failed(String),
 }
@@ -1570,6 +1615,9 @@ fn worker(cfg: ConnConfig, jobs: Receiver<(u64, Job)>, replies: Sender<Reply>, c
 }
 
 fn handle(cfg: &ConnConfig, backend: &mut Option<Backend>, job: Job) -> Outcome {
+    if matches!(&job, Job::Script { control, .. } if control.canceled()) {
+        return Outcome::Script { results: Vec::new(), error: None, canceled: true };
+    }
     if backend.is_none() {
         match Backend::connect(cfg) {
             Ok(b) => *backend = Some(b),
@@ -1586,19 +1634,36 @@ fn handle(cfg: &ConnConfig, backend: &mut Option<Backend>, job: Job) -> Outcome 
             export.run(b);
             Ok(Outcome::Exported)
         }
-        Job::Script { statements } => {
+        Job::Script { statements, control } => {
+            {
+                let mut state = control.0.lock().unwrap();
+                if matches!(*state, ScriptState::Queued) {
+                    *state = ScriptState::Running(b.engine.interrupt_handle());
+                }
+            }
             let mut results = Vec::new();
             let mut error = None;
+            let mut canceled = false;
             for s in statements {
+                if control.canceled() {
+                    canceled = true;
+                    break;
+                }
                 match b.run(&s) {
                     Ok(rs) => results.push(rs),
+                    Err(e) if e == "interrupted" && control.canceled() => {
+                        canceled = true;
+                        break;
+                    }
                     Err(e) => {
                         error = Some(e);
                         break;
                     }
                 }
             }
-            Ok(Outcome::Script { results, error })
+            // Revoke the handle before the serial worker picks up another job, including an export.
+            *control.0.lock().unwrap() = ScriptState::Finished;
+            Ok(Outcome::Script { results, error, canceled })
         }
         Job::Apply { statements } => b.apply(&statements).map(|affected| Outcome::Applied { affected }),
     };
@@ -1623,6 +1688,37 @@ fn handle(cfg: &ConnConfig, backend: &mut Option<Backend>, job: Job) -> Outcome 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cooperative_cancel_keeps_the_current_result_and_skips_later_statements() {
+        struct Cooperative(ScriptControl);
+        impl Engine for Cooperative {
+            fn version(&self) -> String {
+                String::new()
+            }
+            fn run(&mut self, query: &str) -> Result<ResultSet, String> {
+                assert_eq!(query, "first");
+                assert!(!self.0.cancel());
+                Ok(ResultSet::default())
+            }
+            fn tables(&mut self) -> Result<Vec<TableRef>, String> {
+                unreachable!()
+            }
+            fn table_info(&mut self, _: &str, _: &str) -> Result<TableInfo, String> {
+                unreachable!()
+            }
+        }
+        let control = ScriptControl::default();
+        let mut backend = Some(Backend {
+            driver: Driver::Postgres,
+            engine: Box::new(Cooperative(control.clone())),
+            version: String::new(),
+            _tunnel: None,
+        });
+        let job = Job::Script { statements: vec!["first".into(), "second".into()], control };
+        let outcome = handle(&blank(), &mut backend, job);
+        assert!(matches!(outcome, Outcome::Script { results, canceled: true, error: None } if results.len() == 1));
+    }
+
     #[test]
     fn url_ssh_hop() {
         let mut c = ConnConfig::new(1, Driver::Postgres);

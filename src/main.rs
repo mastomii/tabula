@@ -419,7 +419,7 @@ impl App {
 
     fn request_run(&mut self, tab_id: u64, all: bool) {
         let Some(ws) = self.ws_mut() else { return };
-        if ws.tab(tab_id).map(|t| t.running).unwrap_or(true) {
+        if ws.tab(tab_id).map(|t| t.script.is_some()).unwrap_or(true) {
             return;
         }
         let statements = ws.statements_to_run(tab_id, all);
@@ -877,11 +877,11 @@ fn closing_checks_background_edits_and_in_flight_writes() {
     assert_eq!(app.workspaces[0].tabs.len(), 2);
 
     app.workspaces[0].tabs[0].edits.clear();
-    app.workspaces[0].tabs[1].running = true;
+    app.workspaces[0].tabs[1].script = Some(driver::ScriptControl::default());
     app.close_tab(1);
     assert!(!app.disconnect(1));
     assert_eq!(app.workspaces[0].tabs.len(), 2);
-    app.workspaces[0].tabs[1].running = false;
+    app.workspaces[0].tabs[1].script = None;
     assert!(app.disconnect(1), "A plain page read must not block closing");
     assert!(app.workspaces.is_empty());
 }

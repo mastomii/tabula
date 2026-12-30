@@ -901,27 +901,31 @@ pub(crate) fn query_view(
     let tab = &mut ws.tabs[ti];
     let id = tab.id;
 
+    let mut cancel = false;
     egui::TopBottomPanel::top(egui::Id::new(("q-tool", id)))
         .frame(egui::Frame::none().inner_margin(egui::Margin { left: PAGE_X, right: PAGE_X, top: 16.0, bottom: 12.0 }))
         .show_separator_line(false)
         .show_inside(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.add_enabled_ui(!tab.running, |ui| {
-                    let (a, b) = tab.cursor;
-                    let label = if a != b { "▶ Run selection" } else { "▶ Run current" };
-                    if accent_button(ui, pal, label)
-                        .on_hover_text(format!("{} · Ctrl+Enter", driver.language()))
-                        .clicked()
-                    {
-                        cmds.push(Cmd::Run(id, false));
-                    }
-                    if soft_button(ui, pal, "Run all").on_hover_text("Ctrl+Shift+Enter").clicked() {
-                        cmds.push(Cmd::Run(id, true));
-                    }
-                });
-                if tab.running {
+                if let Some(script) = &tab.script {
+                    let (status, cancel_hint) = script.status();
                     spinner(ui, pal, 16.0);
-                    ui.label(RichText::new("Running…").small().color(pal.dim));
+                    ui.label(RichText::new(status).small().color(pal.dim));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(hint) = cancel_hint {
+                            cancel = soft_button(ui, pal, "Cancel").on_hover_text(hint).clicked();
+                        }
+                    });
+                    return;
+                }
+                let (a, b) = tab.cursor;
+                let label = if a != b { "▶ Run selection" } else { "▶ Run current" };
+                if accent_button(ui, pal, label).on_hover_text(format!("{} · Ctrl+Enter", driver.language())).clicked()
+                {
+                    cmds.push(Cmd::Run(id, false));
+                }
+                if soft_button(ui, pal, "Run all").on_hover_text("Ctrl+Shift+Enter").clicked() {
+                    cmds.push(Cmd::Run(id, true));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if let Some(rs) = tab.results.get(tab.shown) {
@@ -1054,7 +1058,7 @@ pub(crate) fn query_view(
             if tab.show_messages || tab.results.is_empty() {
                 egui::ScrollArea::vertical().id_salt(("msgs", id)).auto_shrink([false, false]).show(ui, |ui| {
                     egui::Frame::none().inner_margin(egui::Margin::symmetric(4.0, 14.0)).show(ui, |ui| {
-                        if tab.messages.is_empty() {
+                        if tab.messages.is_empty() && tab.script.is_none() {
                             ui.label(RichText::new("Run a query to see results here.").color(pal.faint));
                         }
                         for (ok, m) in &tab.messages {
@@ -1098,6 +1102,9 @@ pub(crate) fn query_view(
                 }
             }
         });
+    if cancel {
+        ws.cancel_script(id);
+    }
 }
 
 pub(crate) fn sort_rows(rows: &mut [Vec<db::Cell>], c: usize, asc: bool) {

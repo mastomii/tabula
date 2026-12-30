@@ -5,7 +5,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::db::Cell;
 use crate::driver::{
-    first_keyword, ConnConfig, Driver, Job, Outcome, PageQuery, RelKind, ResultSet, Session, TableInfo, TableRef,
+    first_keyword, ConnConfig, Driver, Job, Outcome, PageQuery, RelKind, ResultSet, ScriptControl, Session, TableInfo,
+    TableRef,
 };
 use crate::grid::{Edits, GridState};
 
@@ -103,7 +104,7 @@ pub struct Tab {
     pub results: Vec<std::sync::Arc<ResultSet>>,
     pub shown: usize,
     pub messages: Vec<(bool, String)>,
-    pub running: bool,
+    pub script: Option<ScriptControl>,
     pub show_messages: bool,
     pub result_grid: GridState,
     pub result_sort: Option<(usize, bool)>,
@@ -133,7 +134,7 @@ impl Tab {
             results: Vec::new(),
             shown: 0,
             messages: Vec::new(),
-            running: false,
+            script: None,
             show_messages: false,
             result_grid: GridState::default(),
             result_sort: None,
@@ -151,7 +152,7 @@ impl Tab {
     /// A grid commit keeps its edits until the worker replies. An ordinary
     /// page read can be abandoned, but a script or a commit may still write.
     pub fn write_in_flight(&self) -> bool {
-        self.running || (self.loading && self.has_edits())
+        self.script.is_some() || (self.loading && self.has_edits())
     }
 
     pub fn table(&self) -> Option<(&str, &str, RelKind)> {
@@ -245,7 +246,7 @@ impl Workspace {
         self.submit(Job::Tables, Target::Tables);
         for t in &mut self.tabs {
             t.loading = false;
-            t.running = false;
+            t.script = None;
         }
     }
 
@@ -446,16 +447,30 @@ impl Workspace {
     }
 
     pub fn run_script(&mut self, id: u64, statements: Vec<String>) {
-        if let Some(tab) = self.tab_mut(id) {
-            tab.running = true;
-            tab.messages.clear();
-            tab.results.clear();
-            tab.shown = 0;
-            tab.show_messages = false;
-            tab.result_sort = None;
-            tab.result_grid = GridState::default();
+        let Some(tab) = self.tab_mut(id) else { return };
+        if tab.script.is_some() || statements.is_empty() {
+            return;
         }
-        self.submit(Job::Script { statements }, Target::Script(id));
+        let control = ScriptControl::default();
+        tab.script = Some(control.clone());
+        tab.messages.clear();
+        tab.results.clear();
+        tab.shown = 0;
+        tab.show_messages = false;
+        tab.result_sort = None;
+        tab.result_grid = GridState::default();
+        self.submit(Job::Script { statements, control }, Target::Script(id));
+    }
+
+    pub fn cancel_script(&mut self, id: u64) {
+        let Some(tab) = self.tab_mut(id) else { return };
+        if tab.script.as_ref().is_some_and(ScriptControl::cancel) {
+            tab.script = None;
+            tab.messages = vec![(false, "Query canceled before execution.".into())];
+            tab.show_messages = true;
+            // The worker will skip this job. Ignore its eventual reply if the user has rerun the tab.
+            self.pending.retain(|_, target| !matches!(target, Target::Script(t) if *t == id));
+        }
     }
 
     /// Route finished jobs to their tabs. Returns a status line when something finished.
@@ -519,11 +534,11 @@ impl Workspace {
                         tab.loading = false;
                     }
                 }
-                (Target::Script(id), Outcome::Script { results, error }) => {
+                (Target::Script(id), Outcome::Script { results, error, canceled }) => {
                     let mut wrote = false;
                     let driver = self.cfg.driver;
                     if let Some(tab) = self.tab_mut(id) {
-                        tab.running = false;
+                        tab.script = None;
                         tab.messages.clear();
                         for rs in &results {
                             let head = one_line(&rs.sql, 80);
@@ -548,6 +563,14 @@ impl Workspace {
                             }
                         }
                         let ok = results.len();
+                        if canceled {
+                            let message = if ok == 0 {
+                                "Query canceled."
+                            } else {
+                                "Query canceled. Earlier statements may have changed data."
+                            };
+                            tab.messages.push((false, message.into()));
+                        }
                         if let Some(e) = &error {
                             tab.messages.push((false, e.clone()));
                         }
@@ -556,9 +579,10 @@ impl Workspace {
                         tab.shown = with_rows.len().saturating_sub(1);
                         tab.result_sort = None;
                         tab.result_grid = GridState::default();
-                        tab.show_messages = with_rows.is_empty() || error.is_some();
+                        tab.show_messages = with_rows.is_empty() || error.is_some() || canceled;
                         tab.results = with_rows;
                         status = Some(match &error {
+                            None if canceled => "Query canceled".into(),
                             Some(_) => format!("Query failed after {} statement(s)", ok),
                             None => format!("Query OK · {} statement(s)", ok),
                         });
@@ -569,7 +593,7 @@ impl Workspace {
                 }
                 (Target::Script(id), Outcome::Failed(e)) => {
                     if let Some(tab) = self.tab_mut(id) {
-                        tab.running = false;
+                        tab.script = None;
                         tab.messages = vec![(false, e)];
                         tab.show_messages = true;
                     }
@@ -844,6 +868,37 @@ mod flow_tests {
     }
 
     #[test]
+    fn cancel_queued_and_running_sqlite_queries_without_affecting_the_next_job() {
+        let mut cfg = ConnConfig::new(1, Driver::Sqlite);
+        cfg.path = ":memory:".into();
+        let mut ws = Workspace::open(cfg, &egui::Context::default(), 50);
+        wait(&mut ws, |w| !w.busy());
+        ws.new_query("");
+        let a = ws.active_tab().unwrap().id;
+        let slow = "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<100000000)
+                    SELECT sum(x) FROM n";
+        ws.run_script(a, vec![slow.into(), "CREATE TABLE skipped_a(id)".into()]);
+        let active = ws.tab(a).unwrap().script.clone().unwrap();
+        wait(&mut ws, |_| active.status().0 == "Running…");
+        ws.new_query("");
+        let b = ws.active_tab().unwrap().id;
+        ws.run_script(b, vec!["CREATE TABLE skipped_b(id)".into()]);
+        assert_eq!(ws.tab(b).unwrap().script.as_ref().unwrap().status().0, "Queued");
+        ws.cancel_script(b);
+        assert!(!ws.tab(b).unwrap().write_in_flight());
+        assert!(ws.tab(a).unwrap().write_in_flight());
+        assert_eq!(active.status().0, "Running…");
+        ws.run_script(b, vec!["SELECT count(*) FROM sqlite_master WHERE name LIKE 'skipped_%'".into()]);
+        ws.cancel_script(a);
+        wait(&mut ws, |w| !w.busy());
+        let first = ws.tab(a).unwrap();
+        assert!(first.results.is_empty());
+        assert_eq!(first.messages, vec![(false, "Query canceled.".to_owned())]);
+        assert_eq!(ws.tab(b).unwrap().results[0].rows[0][0], Cell::Int(0));
+        assert!(!active.cancel(), "a past control must not interrupt a later job");
+    }
+
+    #[test]
     fn navigation_preserves_active_and_pending_edits() {
         let mut cfg = ConnConfig::new(1, Driver::Sqlite);
         cfg.path = ":memory:".into();
@@ -986,7 +1041,7 @@ mod flow_tests {
         ws.tab_mut(q).unwrap().results.push(ResultSet::default().into());
         ws.run_script(q, stmts);
         assert!(ws.tab(q).unwrap().results.is_empty(), "no stale result available for export");
-        wait(&mut ws, |w| w.tab(q).map(|t| !t.running).unwrap_or(false));
+        wait(&mut ws, |w| w.tab(q).map(|t| t.script.is_none()).unwrap_or(false));
         let qt = ws.tab(q).unwrap();
         assert_eq!(qt.results.len(), 1);
         assert!(qt.messages.last().map(|m| !m.0 && m.1.contains("nope")).unwrap_or(false));
