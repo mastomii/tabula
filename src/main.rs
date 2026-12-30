@@ -16,6 +16,7 @@ mod png;
 mod settings;
 mod store;
 mod theme;
+mod update_package;
 mod updates;
 mod views;
 mod widgets;
@@ -788,7 +789,10 @@ impl eframe::App for App {
         self.run_cmds(ctx, cmds);
         self.dialogs(ctx, &pal);
         self.finder_ui(ctx, &pal);
-        self.updates.show(ctx, &pal);
+        if self.shot.is_none() {
+            let busy = self.workspaces.iter().any(|w| w.tabs.iter().any(|t| t.has_edits() || t.write_in_flight()));
+            self.updates.show(ctx, &pal, self.saved.settings.auto_update, busy);
+        }
         if self.shot.is_none()
             && ctx.input(|i| i.viewport().close_requested())
             && (0..self.workspaces.len()).any(|i| !self.can_close_workspace(i))

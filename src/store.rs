@@ -23,6 +23,7 @@ use crate::lock::{Sealed, Vault};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub auto_update: bool,
     pub dark: bool,
     pub ui_font: f32,
     pub data_font: f32,
@@ -39,6 +40,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            auto_update: false,
             dark: true,
             ui_font: 13.0,
             data_font: 13.0,
@@ -157,7 +159,7 @@ pub fn data_dir() -> PathBuf {
 
 /// Portable mode: a `data` folder next to the executable holds the connections and settings,
 /// so the whole folder can be carried around. The portable zip ships with that folder.
-fn portable_dir() -> Option<PathBuf> {
+pub(crate) fn portable_dir() -> Option<PathBuf> {
     let dir = std::env::current_exe().ok()?.parent()?.join("data");
     dir.is_dir().then_some(dir)
 }

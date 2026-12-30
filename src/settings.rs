@@ -294,6 +294,7 @@ impl App {
         self.finish_password_job(st);
         let mut keep = true;
         let mut action = None;
+        let before_update = self.saved.settings.auto_update;
         let before_page = self.saved.settings.page_size;
         let protected = self.saved.protected();
         let saved = &mut self.saved;
@@ -328,7 +329,7 @@ impl App {
                         Section::Data => data(ui, pal, &mut saved.settings),
                         Section::Security => action = security(ui, pal, saved, st),
                         Section::Storage => storage(ui, pal, protected),
-                        Section::Updates => self.updates.settings(ui, pal),
+                        Section::Updates => self.updates.settings(ui, pal, &mut saved.settings.auto_update),
                     }
                 });
             });
@@ -352,7 +353,7 @@ impl App {
             self.lock_requested = true;
             keep = false;
         }
-        if !keep {
+        if !keep || before_update != self.saved.settings.auto_update {
             self.persist();
         }
         keep
