@@ -192,7 +192,7 @@ pub enum ConnState {
 enum Target {
     Connect,
     Tables,
-    Info(u64),
+    Info(u64, Option<(String, Cell)>),
     Page(u64),
     Script(u64),
     Apply(u64),
@@ -316,6 +316,30 @@ impl Workspace {
             self.tabs[i].view = view;
             return;
         }
+        self.new_table_tab(t, view, None);
+    }
+
+    /// A link never retargets an existing tab, even for a self-reference.
+    pub fn open_reference(&mut self, id: u64, from: &str, value: Option<Cell>) -> Result<(), String> {
+        let tab = self.tab(id).ok_or("Source tab closed")?;
+        let (schema, _, _) = tab.table().ok_or("Not a table")?;
+        let (table, column) = tab.info.as_ref().and_then(|i| i.references.get(from)).ok_or("Reference unavailable")?;
+        let target = self
+            .tables
+            .iter()
+            .find(|t| t.kind == RelKind::Table && t.schema == schema && t.name.eq_ignore_ascii_case(table))
+            .cloned()
+            .ok_or_else(|| format!("Referenced table {table} is unavailable"))?;
+        if value.as_ref().is_some_and(|v| !can_follow(self.driver(), v)) {
+            return Err("Unsupported reference value".into());
+        }
+        let view = if value.is_some() { View::Data } else { View::Structure };
+        let filter = value.map(|v| (column.clone(), v));
+        self.new_table_tab(&target, view, filter);
+        Ok(())
+    }
+
+    fn new_table_tab(&mut self, t: &TableRef, view: View, filter: Option<(String, Cell)>) {
         let id = next_tab_id();
         let mut tab = Tab::new(
             id,
@@ -328,7 +352,7 @@ impl Workspace {
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
         // Structure first: the page query orders by the primary key once it is known.
-        self.submit(Job::Info { schema: t.schema.clone(), table: t.name.clone() }, Target::Info(id));
+        self.submit(Job::Info { schema: t.schema.clone(), table: t.name.clone() }, Target::Info(id, filter));
     }
 
     pub fn new_query(&mut self, sql: &str) {
@@ -348,7 +372,7 @@ impl Workspace {
         if i < self.tabs.len() && !self.tabs[i].write_in_flight() {
             let id = self.tabs[i].id;
             self.tabs.remove(i);
-            self.pending.retain(|_, t| !matches!(t, Target::Info(x) | Target::Page(x) | Target::Script(x) | Target::Apply(x) if *x == id));
+            self.pending.retain(|_, t| !matches!(t, Target::Info(x, _) | Target::Page(x) | Target::Script(x) | Target::Apply(x) if *x == id));
             if self.active >= self.tabs.len() {
                 self.active = self.tabs.len().saturating_sub(1);
             } else if self.active > i {
@@ -375,7 +399,7 @@ impl Workspace {
         let job = Job::Info { schema: schema.to_string(), table: name.to_string() };
         tab.loading = true;
         tab.error = None;
-        self.submit(job, Target::Info(id));
+        self.submit(job, Target::Info(id, None));
     }
 
     fn load_page(&mut self, id: u64) {
@@ -547,8 +571,20 @@ impl Workspace {
                         self.tables_error = Some(e);
                     }
                 }
-                (Target::Info(id), Outcome::Info(info)) => {
+                (Target::Info(id, filter), Outcome::Info(info)) => {
+                    let driver = self.driver();
                     if let Some(tab) = self.tab_mut(id) {
+                        if let Some((column, value)) = filter {
+                            let Some(i) = info.columns.iter().position(|c| c.name.eq_ignore_ascii_case(&column)) else {
+                                tab.error = Some(format!("Referenced column {column} is unavailable"));
+                                tab.loading = false;
+                                continue;
+                            };
+                            let key = driver.quote_ident(&info.columns[i].name);
+                            tab.applied_filter = Some(format!("{} = {}", key, driver.literal(&value)));
+                            tab.filters[0] =
+                                Filter { column: i + 1, op: FilterOp::Equals, value: value.display_exact() };
+                        }
                         // Default order: primary key, so pages are stable.
                         if tab.sort.is_empty() {
                             if let Some(pk) = info.pk_columns().first() {
@@ -559,7 +595,7 @@ impl Workspace {
                     }
                     self.load_page(id);
                 }
-                (Target::Info(id), Outcome::Failed(e)) => {
+                (Target::Info(id, _), Outcome::Failed(e)) => {
                     if let Some(tab) = self.tab_mut(id) {
                         tab.error = Some(e);
                         tab.loading = false;
@@ -685,6 +721,16 @@ fn one_line(s: &str, max: usize) -> String {
         format!("{}…", flat.chars().take(max).collect::<String>())
     } else {
         flat
+    }
+}
+
+/// Remote SQLite adapters also represent binary previews as Text.
+pub(crate) fn can_follow(driver: Driver, value: &Cell) -> bool {
+    match value {
+        Cell::Int(_) => true,
+        Cell::Real(n) => n.is_finite(),
+        Cell::Text(s) => driver == Driver::Sqlite && !s.contains(['\0', '\u{fffd}']),
+        Cell::Null | Cell::Blob(_) => false,
     }
 }
 
@@ -990,6 +1036,62 @@ mod flow_tests {
             ws.active_tab().unwrap().id
         };
         assert_ne!(open(), open());
+    }
+
+    #[test]
+    fn foreign_key_links_open_independent_tabs_with_an_exact_filter() {
+        let mut cfg = ConnConfig::new(1, Driver::Sqlite);
+        cfg.path = ":memory:".into();
+        let mut ws = Workspace::open(cfg, &egui::Context::default(), 1);
+        ws.new_query(
+            r#"CREATE TABLE "owner(1)" ("key name" TEXT PRIMARY KEY);
+               CREATE TABLE items(id INTEGER PRIMARY KEY, owner TEXT REFERENCES "owner(1)"("key name"));
+               INSERT INTO "owner(1)" VALUES ('  O''Brien  '), ('O''Brien');
+               INSERT INTO items VALUES (1, NULL), (2, '  O''Brien  ');"#,
+        );
+        let query = ws.active_tab().unwrap().id;
+        ws.run_script(query, ws.statements_to_run(query, true));
+        wait(&mut ws, |w| !w.busy());
+        let parent = ws.tables.iter().find(|t| t.name == "owner(1)").unwrap().clone();
+        let child = ws.tables.iter().find(|t| t.name == "items").unwrap().clone();
+        ws.open_table(&parent, View::Data);
+        wait(&mut ws, |w| !w.busy());
+        let existing = ws.active_tab().unwrap().id;
+        ws.open_table(&child, View::Data);
+        wait(&mut ws, |w| !w.busy());
+        let source = ws.active_tab().unwrap().id;
+        ws.tab_mut(source).unwrap().filters[0] = Filter { column: 1, op: FilterOp::Greater, value: "0".into() };
+        ws.apply_filter(source);
+        wait(&mut ws, |w| !w.busy());
+        ws.go_page(source, 1);
+        wait(&mut ws, |w| !w.busy());
+        let tab = ws.tab_mut(source).unwrap();
+        tab.grid.sel = Some((0, 1));
+        tab.edits.changed.insert((0, 0), Cell::Text("3".into()));
+        let value = tab.page.as_ref().unwrap().rows[0][1].clone();
+        assert!(ws.open_reference(source, "owner", Some(Cell::Null)).is_err());
+        assert!(ws.open_reference(source, "owner", Some(Cell::Blob(vec![1]))).is_err());
+        ws.open_reference(source, "owner", Some(value.clone())).unwrap();
+        wait(&mut ws, |w| !w.busy());
+        let related = ws.active_tab().unwrap();
+        assert_ne!(related.id, existing);
+        assert!(related.view == View::Data);
+        assert_eq!(related.total, Some(1));
+        assert_eq!(related.page.as_ref().unwrap().rows[0][0], value);
+        assert_eq!(related.filters[0].column, 1);
+        assert_eq!(related.filters[0].value, "  O'Brien  ");
+        ws.open_reference(source, "owner", None).unwrap();
+        wait(&mut ws, |w| !w.busy());
+        assert!(ws.active_tab().unwrap().view == View::Structure);
+        assert_eq!(ws.tabs.len(), 5);
+        let original = ws.tab(source).unwrap();
+        assert_eq!(original.offset, 1);
+        assert_eq!(original.grid.sel, Some((0, 1)));
+        assert_eq!(original.edits.count(), 1);
+        assert_eq!(original.applied_filter.as_deref(), Some("\"id\" > '0'"));
+        assert_eq!(ws.tab(existing).unwrap().total, Some(2));
+        assert!(ws.tab(existing).unwrap().view == View::Data);
+        assert!(ws.tab(existing).unwrap().applied_filter.is_none());
     }
 
     #[test]

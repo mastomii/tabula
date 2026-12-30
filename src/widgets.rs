@@ -130,13 +130,16 @@ pub(crate) fn simple_table(
     headers: &[&str],
     widths: &[f32],
     rows: Vec<Vec<RichText>>,
-) {
+    link_last_cell: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    let mut clicked = None;
     egui::Frame::none().fill(pal.elevated).rounding(10.0).stroke(Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
         let width = ui.available_width();
         ui.set_width(width);
         ui.spacing_mut().item_spacing.y = 0.0;
         let pad = 14.0;
-        let draw = |ui: &mut egui::Ui, cells: Vec<RichText>, h: f32, header: bool, last: bool| {
+        let mut draw = |ui: &mut egui::Ui, cells: Vec<RichText>, h: f32, row: Option<usize>, last: bool| {
+            let header = row.is_none();
             let (rect, _) = ui.allocate_exact_size(egui::vec2(width, h), egui::Sense::hover());
             if header {
                 ui.painter().rect_filled(rect, egui::Rounding { nw: 10.0, ne: 10.0, sw: 0.0, se: 0.0 }, pal.header);
@@ -154,18 +157,25 @@ pub(crate) fn simple_table(
                 let mut child =
                     ui.new_child(egui::UiBuilder::new().max_rect(cell).layout(Layout::left_to_right(Align::Center)));
                 child.set_clip_rect(cell.intersect(ui.clip_rect()));
-                child.add(egui::Label::new(text).truncate().selectable(!header));
+                if i + 1 == headers.len() && row.is_some_and(&link_last_cell) {
+                    if child.link(text.color(pal.accent)).on_hover_text("Open referenced table").clicked() {
+                        clicked = row;
+                    }
+                } else {
+                    child.add(egui::Label::new(text).truncate().selectable(!header));
+                }
                 x += w;
             }
         };
         let head: Vec<RichText> =
             headers.iter().map(|h| RichText::new(*h).size(11.5).strong().color(pal.faint)).collect();
         let n = rows.len();
-        draw(ui, head, 32.0, true, n == 0);
+        draw(ui, head, 32.0, None, n == 0);
         for (i, r) in rows.into_iter().enumerate() {
-            draw(ui, r, 32.0, false, i + 1 == n);
+            draw(ui, r, 32.0, Some(i), i + 1 == n);
         }
     });
+    clicked
 }
 
 // --- drawing helpers --------------------------------------------------------------------

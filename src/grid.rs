@@ -8,7 +8,7 @@ use egui::{Align, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
 
 use crate::db::Cell;
-use crate::driver::{ColumnInfo, ResultSet};
+use crate::driver::{Driver, ResultSet, TableInfo};
 use crate::theme::Palette;
 
 #[derive(Default)]
@@ -119,10 +119,11 @@ pub struct GridOpts<'a> {
     pub compact: bool,
     pub sort: &'a [(usize, bool)],
     pub multi_sort: bool,
-    pub meta: Option<&'a [ColumnInfo]>,
+    pub meta: Option<(Driver, &'a TableInfo)>,
 }
 
 pub enum GridEvent {
+    Related(String, Cell),
     Inspect(usize),
     Sort(usize, bool),
     Status(String),
@@ -339,7 +340,7 @@ pub fn show(
                             ui.set_clip_rect(ui.clip_rect().intersect(label));
                             ui.set_max_width(label.width().max(0.0));
                         }
-                        let meta = opts.meta.and_then(|m| m.iter().find(|x| x.name == rs.columns[c]));
+                        let meta = opts.meta.and_then(|(_, m)| m.columns.iter().find(|x| x.name == rs.columns[c]));
                         ui.add_space(10.0);
                         match meta {
                             Some(m) if m.pk => {
@@ -519,6 +520,23 @@ pub fn show(
                             if ui.button("Inspect row    Space").clicked() {
                                 events.push(GridEvent::Inspect(r));
                                 ui.close_menu();
+                            }
+                            if let Some((driver, info)) = opts.meta {
+                                let name = &rs.columns[c];
+                                if let Some((table, key)) = info.references.get(name) {
+                                    if let Some(value) = cell_at(rs, edits.as_deref(), r, c)
+                                        .filter(|v| crate::workspace::can_follow(driver, v))
+                                    {
+                                        if ui
+                                            .button("Go to related row")
+                                            .on_hover_text(format!("{table} ({key})"))
+                                            .clicked()
+                                        {
+                                            events.push(GridEvent::Related(name.clone(), value.clone()));
+                                            ui.close_menu();
+                                        }
+                                    }
+                                }
                             }
                             if ui.button("Copy value").clicked() {
                                 let text = cell_at(rs, edits.as_deref(), r, c)

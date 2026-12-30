@@ -149,14 +149,9 @@ pub(super) fn sqlite_table_info(e: &mut dyn Engine, driver: Driver, table: &str)
             extra: String::new(),
         });
     }
-    // Foreign keys only decorate the columns, so a server that refuses the pragma is not an error.
+    // Foreign-key metadata is optional on remote servers.
     if let Ok(fks) = e.run(&format!("PRAGMA foreign_key_list({})", qt)) {
-        for i in 0..fks.rows.len() {
-            let from = fks.text(i, 3);
-            if let Some(c) = info.columns.iter_mut().find(|c| c.name == from) {
-                c.extra = format!("→ {}({})", fks.text(i, 2), fks.text(i, 4));
-            }
-        }
+        super::sqlite::foreign_keys(&mut info, &fks);
     }
     let idx = e.run(&format!(
         "SELECT name, COALESCE(sql, '(automatic)') FROM sqlite_master \

@@ -443,6 +443,7 @@ pub(crate) fn connected_empty(
 pub(crate) const PAGE_X: f32 = 24.0;
 
 pub(crate) enum TableAct {
+    Reference(String, Option<db::Cell>),
     Reload,
     ApplyFilter,
     ClearFilter,
@@ -616,7 +617,7 @@ pub(crate) fn table_view(
 
     if tab.view == View::Structure {
         egui::CentralPanel::default().frame(egui::Frame::none()).show_inside(ui, |ui| {
-            structure(ui, pal, tab, driver);
+            structure(ui, pal, tab, driver, &mut acts);
         });
     } else {
         // Bottom bar: row actions, pending changes, pagination.
@@ -785,7 +786,7 @@ pub(crate) fn table_view(
                 match page {
                     Some(rs) => {
                         let sort_idx: Vec<_> = sort.iter().filter_map(|(c, asc)| rs.col(c).map(|i| (i, *asc))).collect();
-                        let meta = info.as_ref().map(|i| i.columns.as_slice());
+                        let meta = info.as_ref().map(|i| (driver, i));
                         let events = grid::show(
                             ui,
                             pal,
@@ -806,6 +807,9 @@ pub(crate) fn table_view(
                         for e in events {
                             match e {
                                 grid::GridEvent::Sort(c, extend) => acts.push(TableAct::Sort(c, extend)),
+                                grid::GridEvent::Related(name, value) => {
+                                    acts.push(TableAct::Reference(name, Some(value)))
+                                }
                                 grid::GridEvent::Inspect(r) => cmds.push(Cmd::Inspect(r)),
                                 grid::GridEvent::Status(s) => cmds.push(Cmd::Status(s)),
                             }
@@ -825,6 +829,11 @@ pub(crate) fn table_view(
 
     for a in acts {
         match a {
+            TableAct::Reference(name, value) => {
+                if let Err(error) = ws.open_reference(id, &name, value) {
+                    cmds.push(Cmd::Status(error));
+                }
+            }
             TableAct::Reload => ws.reload(id),
             TableAct::ApplyFilter => ws.apply_filter(id),
             TableAct::ClearFilter => ws.clear_filter(id),
@@ -863,7 +872,7 @@ pub(crate) fn table_view(
     }
 }
 
-pub(crate) fn structure(ui: &mut egui::Ui, pal: &Palette, tab: &workspace::Tab, driver: Driver) {
+fn structure(ui: &mut egui::Ui, pal: &Palette, tab: &workspace::Tab, driver: Driver, acts: &mut Vec<TableAct>) {
     let Some(info) = &tab.info else {
         if let Some(e) = &tab.error {
             ui.label(RichText::new(e).color(pal.red));
@@ -906,13 +915,20 @@ pub(crate) fn structure(ui: &mut egui::Ui, pal: &Palette, tab: &workspace::Tab, 
                         ]
                     })
                     .collect();
-                simple_table(
-                    ui,
-                    pal,
-                    &["#", "Column", "Type", "Nullable", "Default", "Key / extra"],
-                    &[44.0, 200.0, 180.0, 90.0, 220.0],
-                    rows,
-                );
+                egui::ScrollArea::horizontal().id_salt("columns").show(ui, |ui| {
+                    ui.set_min_width(850.0);
+                    let clicked = simple_table(
+                        ui,
+                        pal,
+                        &["#", "Column", "Type", "Nullable", "Default", "Key / extra"],
+                        &[44.0, 180.0, 150.0, 90.0, 170.0],
+                        rows,
+                        |i| info.references.contains_key(&info.columns[i].name),
+                    );
+                    if let Some(i) = clicked {
+                        acts.push(TableAct::Reference(info.columns[i].name.clone(), None));
+                    }
+                });
                 ui.add_space(18.0);
                 section(ui, pal, &format!("Indexes ({})", info.indexes.len()));
                 let rows: Vec<Vec<RichText>> = info
@@ -927,7 +943,7 @@ pub(crate) fn structure(ui: &mut egui::Ui, pal: &Palette, tab: &workspace::Tab, 
                         ui.label(RichText::new("No indexes").color(pal.faint));
                     });
                 } else {
-                    simple_table(ui, pal, &["Name", "Definition"], &[240.0], rows);
+                    simple_table(ui, pal, &["Name", "Definition"], &[240.0], rows, |_| false);
                 }
                 ui.add_space(18.0);
                 ui.horizontal(|ui| {
@@ -1185,6 +1201,7 @@ pub(crate) fn query_view(
                             tab.result_sort = Some((c, asc));
                             sort_rows(&mut std::sync::Arc::make_mut(rs).rows, c, asc);
                         }
+                        grid::GridEvent::Related(..) => {} // Query results have no table metadata.
                         grid::GridEvent::Status(s) => cmds.push(Cmd::Status(s)),
                         grid::GridEvent::Inspect(r) => cmds.push(Cmd::Inspect(r)),
                     }

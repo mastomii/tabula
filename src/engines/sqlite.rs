@@ -11,6 +11,26 @@ pub struct Sqlite {
     driver: Driver,
 }
 
+/// PRAGMA foreign_key_list returns one row per *component*. Keep the display
+/// labels for all keys, but only navigate explicit, unambiguous scalar references.
+pub(super) fn foreign_keys(info: &mut TableInfo, keys: &ResultSet) {
+    for i in 0..keys.rows.len() {
+        let from = keys.text(i, 3);
+        let Some(c) = info.columns.iter_mut().find(|c| c.name.eq_ignore_ascii_case(&from)) else { continue };
+        let table = keys.text(i, 2);
+        let column = keys.text(i, 4);
+        c.extra = format!("→ {table}({column})");
+        if table.is_empty() || column.is_empty() || keys.opt(i, 0).is_none() || keys.text(i, 1) != "0" {
+            continue;
+        }
+        let ambiguous = (0..keys.rows.len())
+            .any(|j| j != i && (keys.cell(i, 0) == keys.cell(j, 0) || from.eq_ignore_ascii_case(&keys.text(j, 3))));
+        if !ambiguous {
+            info.references.insert(c.name.clone(), (table, column));
+        }
+    }
+}
+
 pub fn connect(cfg: &ConnConfig) -> Result<Box<dyn Engine>, String> {
     let path = cfg.path.trim();
     if path.is_empty() {
@@ -82,12 +102,7 @@ impl Engine for Sqlite {
             });
         }
         let fks = self.run(&format!("PRAGMA foreign_key_list({})", qt))?;
-        for i in 0..fks.rows.len() {
-            let from = fks.text(i, 3);
-            if let Some(c) = info.columns.iter_mut().find(|c| c.name == from) {
-                c.extra = format!("→ {}({})", fks.text(i, 2), fks.text(i, 4));
-            }
-        }
+        foreign_keys(&mut info, &fks);
         let idx = self.run(&format!(
             "SELECT name, COALESCE(sql, '(automatic)') FROM sqlite_master \
              WHERE type = 'index' AND tbl_name = {} ORDER BY name",
@@ -135,6 +150,20 @@ mod tests {
         db.run("CREATE TABLE items (k BLOB PRIMARY KEY, v TEXT)").unwrap();
         db.run("INSERT INTO items VALUES (X'6162', 'binary'), ('ab', 'text'), (zeroblob(40), 'long')").unwrap();
         db
+    }
+
+    #[test]
+    fn foreign_key_links_skip_composite_implicit_and_ambiguous_targets() {
+        let mut db = database();
+        db.run(
+            "CREATE TABLE child(a,b,c,d,e, FOREIGN KEY(a,b) REFERENCES pair(x,y),
+             FOREIGN KEY(c) REFERENCES items, FOREIGN KEY(d) REFERENCES items(k),
+             FOREIGN KEY(d) REFERENCES other(k), FOREIGN KEY(e) REFERENCES items(k))",
+        )
+        .unwrap();
+        let info = db.table_info("main", "child").unwrap();
+        assert_eq!(info.references.len(), 1);
+        assert_eq!(info.references["e"], ("items".into(), "k".into()));
     }
 
     #[test]

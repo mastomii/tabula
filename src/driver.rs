@@ -1279,6 +1279,8 @@ pub struct ColumnInfo {
 #[derive(Clone, Debug, Default)]
 pub struct TableInfo {
     pub columns: Vec<ColumnInfo>,
+    /// Explicit single-column foreign keys in the same schema, keyed by source column.
+    pub references: BTreeMap<String, (String, String)>,
     /// (name, definition)
     pub indexes: Vec<(String, String)>,
     pub ddl: String,
