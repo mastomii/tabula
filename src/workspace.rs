@@ -444,6 +444,11 @@ impl Workspace {
         if let Some(tab) = self.tab_mut(id) {
             tab.running = true;
             tab.messages.clear();
+            tab.results.clear();
+            tab.shown = 0;
+            tab.show_messages = false;
+            tab.result_sort = None;
+            tab.result_grid = GridState::default();
         }
         self.submit(Job::Script { statements }, Target::Script(id));
     }
@@ -963,7 +968,9 @@ mod flow_tests {
         let q = ws.tabs.last().unwrap().id;
         let stmts = ws.statements_to_run(q, true);
         assert_eq!(stmts.len(), 3);
+        ws.tab_mut(q).unwrap().results.push(ResultSet::default());
         ws.run_script(q, stmts);
+        assert!(ws.tab(q).unwrap().results.is_empty(), "no stale result available for export");
         wait(&mut ws, |w| w.tab(q).map(|t| !t.running).unwrap_or(false));
         let qt = ws.tab(q).unwrap();
         assert_eq!(qt.results.len(), 1);
