@@ -606,7 +606,7 @@ pub(crate) fn table_view(
             ui.add_space(10.0);
             let y = row.response.rect.bottom() + 9.5;
             ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0_f32, pal.border));
-            if tab.view == View::Data && driver.filterable() {
+            if tab.view == View::Data && tab.info.is_some() && driver.filterable() {
                 ui.add_space(2.0);
                 filter_bar(ui, pal, tab, &mut acts);
                 ui.add_space(14.0);
@@ -615,7 +615,7 @@ pub(crate) fn table_view(
             }
         });
 
-    if tab.view == View::Structure {
+    if tab.view == View::Structure || tab.info.is_none() {
         egui::CentralPanel::default().frame(egui::Frame::none()).show_inside(ui, |ui| {
             structure(ui, pal, tab, driver, &mut acts);
         });
@@ -875,7 +875,16 @@ pub(crate) fn table_view(
 fn structure(ui: &mut egui::Ui, pal: &Palette, tab: &workspace::Tab, driver: Driver, acts: &mut Vec<TableAct>) {
     let Some(info) = &tab.info else {
         if let Some(e) = &tab.error {
-            ui.label(RichText::new(e).color(pal.red));
+            ui.vertical_centered(|ui| {
+                ui.add_space((ui.available_height() * 0.3).max(8.0));
+                ui.label(RichText::new("Could not load table structure").color(pal.red));
+                if accent_button(ui, pal, "Retry").clicked() {
+                    acts.push(TableAct::Reload);
+                }
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.label(RichText::new(e).color(pal.dim));
+                });
+            });
         } else {
             ui.vertical_centered(|ui| {
                 ui.add_space((ui.available_height() * 0.32).max(16.0));

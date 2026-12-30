@@ -86,6 +86,8 @@ pub struct Tab {
     pub view: View,
     // table tabs
     pub info: Option<TableInfo>,
+    // Keep the exact target across metadata retries until the filter can be applied.
+    pending_reference: Option<(String, Cell)>,
     pub page: Option<ResultSet>,
     pub total: Option<u64>,
     pub offset: usize,
@@ -122,6 +124,7 @@ impl Tab {
             kind,
             view: View::Data,
             info: None,
+            pending_reference: None,
             page: None,
             total: None,
             offset: 0,
@@ -194,7 +197,7 @@ pub enum ConnState {
 enum Target {
     Connect,
     Tables,
-    Info(u64, Option<(String, Cell)>),
+    Info(u64),
     Page(u64),
     Script(u64),
     Apply(u64),
@@ -350,11 +353,12 @@ impl Workspace {
         );
         tab.page_size = self.page_size;
         tab.view = view;
+        tab.pending_reference = filter;
         tab.loading = true;
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
         // Structure first: the page query orders by the primary key once it is known.
-        self.submit(Job::Info { schema: t.schema.clone(), table: t.name.clone() }, Target::Info(id, filter));
+        self.submit(Job::Info { schema: t.schema.clone(), table: t.name.clone() }, Target::Info(id));
     }
 
     pub fn new_query(&mut self, sql: &str) {
@@ -374,7 +378,7 @@ impl Workspace {
         if i < self.tabs.len() && !self.tabs[i].write_in_flight() {
             let id = self.tabs[i].id;
             self.tabs.remove(i);
-            self.pending.retain(|_, t| !matches!(t, Target::Info(x, _) | Target::Page(x) | Target::Script(x) | Target::Apply(x) if *x == id));
+            self.pending.retain(|_, t| !matches!(t, Target::Info(x) | Target::Page(x) | Target::Script(x) | Target::Apply(x) if *x == id));
             if self.active >= self.tabs.len() {
                 self.active = self.tabs.len().saturating_sub(1);
             } else if self.active > i {
@@ -401,7 +405,7 @@ impl Workspace {
         let job = Job::Info { schema: schema.to_string(), table: name.to_string() };
         tab.loading = true;
         tab.error = None;
-        self.submit(job, Target::Info(id, None));
+        self.submit(job, Target::Info(id));
     }
 
     fn load_page(&mut self, id: u64) {
@@ -573,19 +577,20 @@ impl Workspace {
                         self.tables_error = Some(e);
                     }
                 }
-                (Target::Info(id, filter), Outcome::Info(info)) => {
+                (Target::Info(id), Outcome::Info(info)) => {
                     let driver = self.driver();
                     if let Some(tab) = self.tab_mut(id) {
-                        if let Some((column, value)) = filter {
-                            let Some(i) = info.columns.iter().position(|c| c.name.eq_ignore_ascii_case(&column)) else {
+                        if let Some((column, value)) = &tab.pending_reference {
+                            let Some(i) = info.columns.iter().position(|c| c.name.eq_ignore_ascii_case(column)) else {
                                 tab.error = Some(format!("Referenced column {column} is unavailable"));
                                 tab.loading = false;
                                 continue;
                             };
                             let key = driver.quote_ident(&info.columns[i].name);
-                            tab.applied_filter = Some(format!("{} = {}", key, driver.literal(&value)));
+                            tab.applied_filter = Some(format!("{} = {}", key, driver.literal(value)));
                             tab.filters[0] =
                                 Filter { column: i + 1, op: FilterOp::Equals, value: value.display_exact() };
+                            tab.pending_reference = None;
                         }
                         // Default order: primary key, so pages are stable.
                         if tab.sort.is_empty() {
@@ -597,8 +602,12 @@ impl Workspace {
                     }
                     self.load_page(id);
                 }
-                (Target::Info(id, _), Outcome::Failed(e)) => {
+                (Target::Info(id), Outcome::Failed(e)) => {
                     if let Some(tab) = self.tab_mut(id) {
+                        // Never allow editing or following links through obsolete column metadata.
+                        tab.info = None;
+                        tab.page = None;
+                        tab.total = None;
                         tab.error = Some(e);
                         tab.loading = false;
                     }
@@ -1041,6 +1050,58 @@ mod flow_tests {
     }
 
     #[test]
+    fn structure_retry_replaces_stale_metadata_after_refresh_fails() {
+        let mut cfg = ConnConfig::new(1, Driver::Sqlite);
+        cfg.path = ":memory:".into();
+        let ctx = egui::Context::default();
+        crate::widgets::install_fonts(&ctx);
+        let mut ws = Workspace::open(cfg, &ctx, 50);
+        ws.new_query("CREATE TABLE items(old_col); CREATE VIEW v AS SELECT * FROM items;");
+        let query = ws.active_tab().unwrap().id;
+        ws.run_script(query, ws.statements_to_run(query, true));
+        wait(&mut ws, |w| !w.busy());
+        let view = ws.tables.iter().find(|t| t.name == "v").unwrap().clone();
+        ws.open_table(&view, View::Structure);
+        wait(&mut ws, |w| !w.busy());
+        let id = ws.active_tab().unwrap().id;
+        let draw = |ws: &mut Workspace, events| {
+            ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    crate::views::table_view(ui, &crate::Palette::dark(), &Default::default(), ws, &mut vec![]);
+                });
+            }).shapes.into_iter().filter_map(|s| match s.shape {
+                egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos)),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        draw(&mut ws, vec![]);
+        let before = draw(&mut ws, vec![]);
+        assert!(before.iter().any(|(label, _)| label == "old_col"));
+        assert!(before.iter().any(|(label, _)| label == "No indexes"));
+        ws.run_script(query, vec!["DROP TABLE items".into()]);
+        wait(&mut ws, |w| !w.busy());
+        ws.reload(id);
+        wait(&mut ws, |w| !w.busy());
+        assert!(ws.tab(id).unwrap().error.is_some() && ws.tab(id).unwrap().page.is_none());
+        let failed = draw(&mut ws, vec![]);
+        assert!(!failed.iter().any(|(label, _)| label == "old_col" || label == "Copy"));
+        let pos = failed.iter().find(|(label, _)| label == "Retry").unwrap().1 + egui::vec2(6.0, 4.0);
+        ws.run_script(query, vec!["CREATE TABLE items(new_col)".into()]);
+        wait(&mut ws, |w| !w.busy());
+        for pressed in [true, false] {
+            let click = egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            draw(&mut ws, vec![egui::Event::PointerMoved(pos), click]);
+        }
+        wait(&mut ws, |w| !w.busy());
+        assert!(draw(&mut ws, vec![]).iter().any(|(label, _)| label == "new_col"));
+    }
+
+    #[test]
     fn foreign_key_links_open_independent_tabs_with_an_exact_filter() {
         let mut cfg = ConnConfig::new(1, Driver::Sqlite);
         cfg.path = ":memory:".into();
@@ -1073,7 +1134,16 @@ mod flow_tests {
         let value = tab.page.as_ref().unwrap().rows[0][1].clone();
         assert!(ws.open_reference(source, "owner", Some(Cell::Null)).is_err());
         assert!(ws.open_reference(source, "owner", Some(Cell::Blob(vec![1]))).is_err());
+        // A missing target column must not silently remove the filter on Retry.
+        ws.run_script(query, vec![r#"ALTER TABLE "owner(1)" RENAME COLUMN "key name" TO moved"#.into()]);
+        wait(&mut ws, |w| !w.busy());
         ws.open_reference(source, "owner", Some(value.clone())).unwrap();
+        wait(&mut ws, |w| !w.busy());
+        let linked = ws.active_tab().unwrap().id;
+        assert!(ws.tab(linked).unwrap().error.is_some());
+        ws.run_script(query, vec![r#"ALTER TABLE "owner(1)" RENAME COLUMN moved TO "key name""#.into()]);
+        wait(&mut ws, |w| !w.busy());
+        ws.reload(linked);
         wait(&mut ws, |w| !w.busy());
         let related = ws.active_tab().unwrap();
         assert_ne!(related.id, existing);
