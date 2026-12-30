@@ -6,6 +6,28 @@ use egui::{Color32, FontId};
 use crate::theme::Palette;
 use crate::workspace::Workspace;
 
+/// Continuation rows have no line number. Use the editor's actual row heights
+/// so empty lines and fallback fonts stay aligned when the viewport resizes.
+pub(crate) fn line_numbers(ui: &egui::Ui, out: &egui::text_edit::TextEditOutput, font: &FontId, color: Color32) {
+    let clip = ui.clip_rect();
+    let mut line = 1;
+    let mut first = true;
+    for row in &out.galley.rows {
+        let top = out.galley_pos.y + row.rect.top();
+        if top > clip.bottom() {
+            break;
+        }
+        if first && top + row.rect.height() >= clip.top() {
+            let pos = egui::pos2(out.galley_pos.x - 14.0, top);
+            ui.painter().text(pos, egui::Align2::RIGHT_TOP, line.to_string(), font.clone(), color);
+        }
+        first = row.ends_with_newline;
+        if first {
+            line += 1;
+        }
+    }
+}
+
 pub(crate) struct Completion {
     selected: usize,
     accept: bool,
@@ -356,6 +378,52 @@ mod tests {
     use egui::{Event, Key, Modifiers};
 
     #[test]
+    fn wrap_lines_numbers_logical_rows_including_blank_lines() {
+        let ctx = egui::Context::default();
+        let mut cfg = ConnConfig::new(1, Driver::Sqlite);
+        cfg.path = ":memory:".into();
+        let mut ws = Workspace::open(cfg, &ctx, 50);
+        let sql = "SELECT customer_id, updated_at, order_date, total_amount, order_id, tax FROM orders;\n\nSELECT 2;\n";
+        ws.new_query(sql);
+        assert!(!ws.tabs[0].wrap_lines);
+        for wrap in [false, true, false] {
+            ws.tabs[0].wrap_lines = wrap;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(440.0, 740.0))),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    crate::views::query_view(ui, &Palette::dark(), &Default::default(), &mut ws, &mut vec![]);
+                });
+            });
+            let text: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t),
+                    _ => None,
+                })
+                .collect();
+            let editor = text.iter().find(|t| t.galley.text() == sql).unwrap();
+            let rows = &editor.galley.rows;
+            assert_eq!(rows.len() > 4, wrap);
+            let numbers: Vec<_> =
+                text.iter().filter_map(|t| t.galley.text().parse::<usize>().ok().map(|n| (n, t.pos.y))).collect();
+            assert_eq!(numbers.len(), 4);
+            for (i, (number, y)) in numbers.into_iter().enumerate() {
+                assert_eq!(number, i + 1);
+                let row = if i == 0 { 0 } else { rows.len() - 4 + i };
+                assert!((y - editor.pos.y - rows[row].rect.top()).abs() < 1.0);
+            }
+        }
+        ws.tabs[0].wrap_lines = true;
+        ws.new_query("");
+        assert!(!ws.tabs[1].wrap_lines);
+        assert!(ws.tabs[0].wrap_lines);
+    }
+
+    #[test]
     fn complete_sql_from_workspace_only() {
         let ctx = egui::Context::default();
         let mut cfg = ConnConfig::new(1, Driver::Sqlite);
@@ -397,6 +465,7 @@ mod tests {
         draw(&mut ws, vec![Event::Text("!".into())]);
         assert_eq!(ws.tabs[1].sql, "SELECT 'é' FROM \"order id\"!");
         assert!(ws.tabs[1].script.is_none());
+        ws.tabs[1].wrap_lines = true;
         draw(&mut ws, vec![Event::Text(" ord".into())]);
         draw(&mut ws, key(Key::Space, Modifiers::CTRL));
         for _ in 0..12 {

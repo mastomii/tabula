@@ -997,6 +997,8 @@ pub(crate) fn query_view(
                         cmds.push(Cmd::History);
                         ui.close_menu();
                     }
+                    ui.separator();
+                    ui.checkbox(&mut tab.wrap_lines, "Wrap lines");
                 });
                 if let Some(script) = &tab.script {
                     let (status, cancel_hint) = script.status();
@@ -1053,29 +1055,22 @@ pub(crate) fn query_view(
                 .inner_margin(egui::Margin { left: 8.0, right: 8.0, top: 12.0, bottom: 8.0 })
                 .show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
-                    egui::ScrollArea::both().id_salt(("q-scroll", id)).auto_shrink([false, false]).show(ui, |ui| {
+                    let wrap = tab.wrap_lines;
+                    let scroll = egui::ScrollArea::new([!wrap, true]).id_salt(("q-scroll", id, wrap));
+                    scroll.auto_shrink([false, false]).show(ui, |ui| {
                         let font = egui::FontId::monospace(settings.editor_font);
                         let pal2 = *pal;
-                        let mut layouter = |ui: &egui::Ui, text: &str, _wrap: f32| {
-                            // No soft wrap: lines stay aligned with the gutter numbers.
+                        let mut layouter = |ui: &egui::Ui, text: &str, width: f32| {
                             let mut job = editor::highlight_cached(ui.ctx(), text, &font, &pal2);
-                            job.wrap.max_width = f32::INFINITY;
+                            job.wrap.max_width = if wrap { width } else { f32::INFINITY };
                             ui.fonts(|f| f.layout_job(job))
                         };
                         let lines = tab.sql.split('\n').count().max(1);
                         let digits = lines.to_string().len().max(2);
-                        let numbers: String =
-                            (1..=lines).map(|n| format!("{:>w$}", n, w = digits)).collect::<Vec<_>>().join("\n");
+                        let gutter = digits as f32 * ui.fonts(|f| f.glyph_width(&font, '0'));
                         ui.spacing_mut().item_spacing.x = 0.0;
                         ui.horizontal_top(|ui| {
-                            ui.add_space(4.0);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(numbers).font(font.clone()).color(pal.faint),
-                                )
-                                .selectable(false),
-                            );
-                            ui.add_space(14.0);
+                            ui.add_space(4.0 + gutter + 14.0);
                             let out = egui::TextEdit::multiline(&mut tab.sql)
                                 .id(editor_id)
                                 .code_editor()
@@ -1087,6 +1082,7 @@ pub(crate) fn query_view(
                                 .frame(false)
                                 .layouter(&mut layouter)
                                 .show(ui);
+                            editor::line_numbers(ui, &out, &font, pal.faint);
                             if let Some(cr) = out.cursor_range {
                                 tab.cursor = (cr.primary.ccursor.index, cr.secondary.ccursor.index);
                             }
