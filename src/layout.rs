@@ -74,11 +74,11 @@ impl App {
                 if sidebar_toggle(ui, pal, false).clicked() {
                     cmds.push(Cmd::ToggleSidebar);
                 }
-                if small_icon(ui, pal, "⚙").on_hover_text("Settings").clicked() {
+                if small_icon(ui, pal, "⚙", "Settings").clicked() {
                     self.dialog = Some(Dialog::Settings(SettingsUi::default()));
                 }
                 let (glyph, tip) = if self.saved.settings.dark { ("☀", "Light mode") } else { ("☾", "Dark mode") };
-                if small_icon(ui, pal, glyph).on_hover_text(tip).clicked() {
+                if small_icon(ui, pal, glyph, tip).clicked() {
                     self.saved.settings.dark = !self.saved.settings.dark;
                     self.persist();
                 }
@@ -94,7 +94,7 @@ impl App {
                 let w = ui.available_width() - SWITCH_H - ui.spacing().item_spacing.x;
                 let r = switcher_button(ui, pal, current.as_ref().map(|c| &c.0), w);
                 ui.add_enabled_ui(current.is_some(), |ui| {
-                    if square_button(ui, pal, "✎", SWITCH_H).on_hover_text("New SQL query (Ctrl+T)").clicked() {
+                    if square_button(ui, pal, "✎", SWITCH_H, "New SQL query (Ctrl+T)").clicked() {
                         cmds.push(Cmd::NewQuery(String::new()));
                     }
                 });
@@ -147,7 +147,7 @@ impl App {
         let Some(ws) = self.current.and_then(|i| self.workspaces.get_mut(i)) else {
             // Not connected: the saved connections are the navigation.
             sidebar_section(ui, pal, "Connections", Some(self.saved.connections.len()), |ui| {
-                if small_icon(ui, pal, "+").on_hover_text("New connection (Ctrl+N)").clicked() {
+                if small_icon(ui, pal, "+", "New connection (Ctrl+N)").clicked() {
                     cmds.push(Cmd::NewConnection);
                 }
             });
@@ -201,7 +201,7 @@ impl App {
         });
         sidebar_section(ui, pal, "Tables", count, |ui| {
             let hint = if listing { "Loading tables…" } else { "Refresh table list" };
-            if refresh_button(ui, pal, true, listing).on_hover_text(hint).clicked() {
+            if refresh_button(ui, pal, true, listing, hint).clicked() {
                 refresh = true;
             }
         });
@@ -462,7 +462,7 @@ pub(crate) fn switcher_button(
 }
 
 /// A square button with one glyph.
-pub(crate) fn square_button(ui: &mut egui::Ui, pal: &Palette, glyph: &str, size: f32) -> egui::Response {
+pub(crate) fn square_button(ui: &mut egui::Ui, pal: &Palette, glyph: &str, size: f32, label: &str) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
     let enabled = ui.is_enabled();
     let fill = motion::mix(pal.control, pal.hover, if enabled { motion::hover(ui, &resp) } else { 0.0 });
@@ -474,7 +474,7 @@ pub(crate) fn square_button(ui: &mut egui::Ui, pal: &Palette, glyph: &str, size:
         egui::FontId::proportional(15.0),
         if enabled { pal.text } else { pal.faint },
     );
-    hand(resp)
+    icon_action(ui, pal, resp, label)
 }
 
 /// Looks like a search field, acts like a button (opens the finder).

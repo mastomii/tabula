@@ -33,24 +33,23 @@ pub(crate) fn window_buttons(ui: &mut egui::Ui, pal: &Palette) {
     let ctx = ui.ctx().clone();
     let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
     ui.spacing_mut().item_spacing.x = 2.0;
-    let button = |ui: &mut egui::Ui, danger: bool| {
+    let button = |ui: &mut egui::Ui, danger: bool, label: &str| {
         let (rect, r) = ui.allocate_exact_size(egui::vec2(34.0, 28.0), egui::Sense::click());
-        let r = hand(r);
         let t = motion::hover(ui, &r);
         ui.painter().rect_filled(rect, 7.0, (if danger { pal.red } else { pal.hover }).gamma_multiply(t));
-        (rect, r, t)
+        (rect, icon_action(ui, pal, r, label), t)
     };
     // Right to left: close first.
-    let (rect, r, t) = button(ui, true);
+    let (rect, r, t) = button(ui, true, "Close");
     let c = rect.center();
     let col = motion::mix(pal.dim, Color32::WHITE, t);
     let st = Stroke::new(1.2_f32, col);
     ui.painter().line_segment([c + egui::vec2(-4.5, -4.5), c + egui::vec2(4.5, 4.5)], st);
     ui.painter().line_segment([c + egui::vec2(-4.5, 4.5), c + egui::vec2(4.5, -4.5)], st);
-    if r.on_hover_text("Close").clicked() {
+    if r.clicked() {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
-    let (rect, r, t) = button(ui, false);
+    let (rect, r, t) = button(ui, false, if max { "Restore" } else { "Maximize" });
     let c = rect.center();
     let st = Stroke::new(1.2_f32, motion::mix(pal.dim, pal.text, t));
     if max {
@@ -64,14 +63,14 @@ pub(crate) fn window_buttons(ui: &mut egui::Ui, pal: &Palette) {
     } else {
         ui.painter().rect_stroke(egui::Rect::from_center_size(c, egui::vec2(9.0, 9.0)), 1.5, st);
     }
-    if r.on_hover_text(if max { "Restore" } else { "Maximize" }).clicked() {
+    if r.clicked() {
         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
     }
-    let (rect, r, t) = button(ui, false);
+    let (rect, r, t) = button(ui, false, "Minimize");
     let c = rect.center();
     let st = Stroke::new(1.2_f32, motion::mix(pal.dim, pal.text, t));
     ui.painter().line_segment([c + egui::vec2(-4.5, 0.0), c + egui::vec2(4.5, 0.0)], st);
-    if r.on_hover_text("Minimize").clicked() {
+    if r.clicked() {
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
     }
 }
@@ -300,8 +299,50 @@ fn eased_button(ui: &mut egui::Ui, text: RichText, fill: Color32, hot: Color32, 
     resp
 }
 
+/// Share the tooltip and accessible name across custom-painted icon buttons.
+pub(crate) fn icon_action(ui: &egui::Ui, pal: &Palette, r: egui::Response, label: &str) -> egui::Response {
+    let enabled = r.enabled() && r.sense.click;
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    if enabled && r.has_focus() {
+        ui.painter().rect_stroke(r.rect.shrink(1.0), 6.0, Stroke::new(2.0_f32, pal.accent));
+        if r.gained_focus() {
+            r.scroll_to_me(None);
+        }
+    }
+    hand(r).on_hover_text(label)
+}
+
+#[test]
+fn icon_actions_show_focus_and_announce_names() {
+    let ctx = egui::Context::default();
+    let pal = Palette::dark();
+    let draw = |events| {
+        ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                refresh_button(ui, &pal, true, true, "Loading");
+                small_icon(ui, &pal, "+", "New connection");
+                sidebar_toggle(ui, &pal, true);
+            });
+        })
+    };
+    draw(vec![]);
+    for name in ["New connection", "Show sidebar (Ctrl+B)"] {
+        let output = draw(vec![egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(output.platform_output.events.iter().any(|e| e.widget_info().label.as_deref() == Some(name)));
+        assert!(output.shapes.iter().any(|s| {
+            matches!(&s.shape, egui::Shape::Rect(r) if r.stroke == Stroke::new(2.0_f32, pal.accent))
+        }));
+    }
+}
+
 /// A square button with one glyph, the same height as every other control.
-pub(crate) fn icon_button(ui: &mut egui::Ui, pal: &Palette, glyph: &str) -> egui::Response {
+pub(crate) fn icon_button(ui: &mut egui::Ui, pal: &Palette, glyph: &str, label: &str) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(CONTROL_H, CONTROL_H), egui::Sense::click());
     let enabled = ui.is_enabled();
     let fill = motion::mix(pal.control, pal.hover, if enabled { motion::hover(ui, &resp) } else { 0.0 });
@@ -313,7 +354,7 @@ pub(crate) fn icon_button(ui: &mut egui::Ui, pal: &Palette, glyph: &str) -> egui
         egui::FontId::proportional(15.0),
         if enabled { pal.text } else { pal.faint },
     );
-    hand(resp)
+    icon_action(ui, pal, resp, label)
 }
 
 /// The show/hide sidebar button: a small window outline with its left column filled.
@@ -332,10 +373,10 @@ pub(crate) fn sidebar_toggle(ui: &mut egui::Ui, pal: &Palette, hidden: bool) -> 
         p.rect_filled(col, egui::Rounding { nw: 2.5, sw: 2.5, ne: 0.0, se: 0.0 }, c);
     }
     let tip = if hidden { "Show sidebar (Ctrl+B)" } else { "Hide sidebar (Ctrl+B)" };
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip)
+    icon_action(ui, pal, resp, tip)
 }
 
-pub(crate) fn small_icon(ui: &mut egui::Ui, pal: &Palette, glyph: &str) -> egui::Response {
+pub(crate) fn small_icon(ui: &mut egui::Ui, pal: &Palette, glyph: &str, label: &str) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
     let enabled = ui.is_enabled();
     if enabled {
@@ -348,7 +389,7 @@ pub(crate) fn small_icon(ui: &mut egui::Ui, pal: &Palette, glyph: &str) -> egui:
         egui::FontId::proportional(14.0),
         motion::mix(pal.dim, pal.text, motion::hover(ui, &resp)),
     );
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    icon_action(ui, pal, resp, label)
 }
 
 /// A single-line text field with comfortable padding; every field in the app uses it.
@@ -714,7 +755,7 @@ pub(crate) fn spinner(ui: &mut egui::Ui, pal: &Palette, size: f32) -> egui::Resp
 
 /// Refresh that turns into its own spinner while `busy` (and cannot be clicked then), so the
 /// action and its progress share one place. `small` is the borderless sidebar size.
-pub(crate) fn refresh_button(ui: &mut egui::Ui, pal: &Palette, small: bool, busy: bool) -> egui::Response {
+pub(crate) fn refresh_button(ui: &mut egui::Ui, pal: &Palette, small: bool, busy: bool, label: &str) -> egui::Response {
     let side = if small { 22.0 } else { CONTROL_H };
     let sense = if busy { egui::Sense::hover() } else { egui::Sense::click() };
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(side, side), sense);
@@ -734,11 +775,7 @@ pub(crate) fn refresh_button(ui: &mut egui::Ui, pal: &Palette, small: bool, busy
     if t > 0.0 {
         paint_spinner(ui.ctx(), p, rect.center(), r, pal.accent.gamma_multiply(t));
     }
-    if busy {
-        resp
-    } else {
-        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-    }
+    icon_action(ui, pal, resp, label)
 }
 
 /// A 9×9 dot matrix with a light sweeping across it diagonally, echoing the logo's grid:

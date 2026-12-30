@@ -132,13 +132,14 @@ pub(crate) fn tab_bar(ui: &mut egui::Ui, pal: &Palette, ws: &mut Workspace, side
                                         egui::pos2(rect.right() - 14.0, rect.center().y),
                                         egui::vec2(18.0, 18.0),
                                     );
-                                    let cr = hand(ui.interact(close, ui.id().with(("close", tab.id)), egui::Sense::click()));
+                                    let cr = ui.interact(close, ui.id().with(("close", tab.id)), egui::Sense::click());
                                     ui.painter().rect_filled(
                                         close,
                                         5.0,
                                         pal.border_hi.gamma_multiply(motion::hover(ui, &cr)),
                                     );
-                                    let show_x = hot.max(on).max(motion::hover(ui, &cr));
+                                    let cr = icon_action(ui, pal, cr, "Close tab");
+                                    let show_x = if cr.has_focus() { 1.0 } else { hot.max(on).max(motion::hover(ui, &cr)) };
                                     if show_x > 0.0 {
                                         ui.painter().text(
                                             close.center(),
@@ -156,7 +157,7 @@ pub(crate) fn tab_bar(ui: &mut egui::Ui, pal: &Palette, ws: &mut Workspace, side
                                 }
                                 ui.set_opacity(1.0);
                                 ui.add_space(2.0);
-                                if small_icon(ui, pal, "+").on_hover_text("New SQL query (Ctrl+T)").clicked() {
+                                if small_icon(ui, pal, "+", "New SQL query (Ctrl+T)").clicked() {
                                     cmds.push(Cmd::NewQuery(String::new()));
                                 }
                             });
@@ -524,7 +525,7 @@ fn filter_bar(ui: &mut egui::Ui, pal: &Palette, tab: &mut workspace::Tab, acts: 
                 ui.push_id(i, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         apply |= filter_fields(ui, f, &cols);
-                        if icon_button(ui, pal, "×").on_hover_text("Remove condition").clicked() {
+                        if icon_button(ui, pal, "×", "Remove condition").clicked() {
                             remove = Some(i);
                         }
                     });
@@ -542,7 +543,7 @@ fn filter_bar(ui: &mut egui::Ui, pal: &Palette, tab: &mut workspace::Tab, acts: 
         } else {
             apply = filter_fields(ui, &mut tab.filters[0], &cols);
         }
-        if icon_button(ui, pal, "+").on_hover_text("Add filter condition").clicked() {
+        if icon_button(ui, pal, "+", "Add filter condition").clicked() {
             tab.filters.push(workspace::Filter::default());
         }
         let complete = tab.filters.len() == 1 || tab.filters.iter().all(|f| {
@@ -610,7 +611,7 @@ pub(crate) fn table_view(
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let hint = if tab.loading { "Loading…" } else { "Refresh (Ctrl+R / F5)" };
-                    if refresh_button(ui, pal, false, tab.loading).on_hover_text(hint).clicked() {
+                    if refresh_button(ui, pal, false, tab.loading, hint).clicked() {
                         acts.push(TableAct::Reload);
                     }
                 });
@@ -692,12 +693,12 @@ pub(crate) fn table_view(
                             None => shown == page_size,
                         };
                         ui.add_enabled_ui(has_next && !tab.loading, |ui| {
-                            if icon_button(ui, pal, "›").on_hover_text("Next page").clicked() {
+                            if icon_button(ui, pal, "›", "Next page").clicked() {
                                 acts.push(TableAct::Page(1));
                             }
                         });
                         ui.add_enabled_ui(tab.offset > 0 && !tab.loading, |ui| {
-                            if icon_button(ui, pal, "‹").on_hover_text("Previous page").clicked() {
+                            if icon_button(ui, pal, "‹", "Previous page").clicked() {
                                 acts.push(TableAct::Page(-1));
                             }
                         });
