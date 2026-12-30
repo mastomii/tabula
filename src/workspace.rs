@@ -220,7 +220,7 @@ enum Target {
     Connect,
     Tables,
     Info(u64),
-    Page(u64),
+    Page(u64, std::time::Instant),
     Script(u64),
     More(u64, usize),
     Apply(u64),
@@ -401,7 +401,7 @@ impl Workspace {
         if i < self.tabs.len() && !self.tabs[i].write_in_flight() {
             let id = self.tabs[i].id;
             self.tabs.remove(i);
-            self.pending.retain(|_, t| !matches!(t, Target::Info(x) | Target::Page(x) | Target::Script(x) | Target::More(x, _) | Target::Apply(x) if *x == id));
+            self.pending.retain(|_, t| !matches!(t, Target::Info(x) | Target::Page(x, _) | Target::Script(x) | Target::More(x, _) | Target::Apply(x) if *x == id));
             if self.active >= self.tabs.len() {
                 self.active = self.tabs.len().saturating_sub(1);
             } else if self.active > i {
@@ -437,7 +437,7 @@ impl Workspace {
         tab.loading = true;
         tab.error = None;
         let keys = tab.page_keys();
-        self.submit(Job::Page(q, keys), Target::Page(id));
+        self.submit(Job::Page(q, keys), Target::Page(id, std::time::Instant::now()));
     }
 
     /// Build and apply the WHERE clause from the filter bar.
@@ -649,7 +649,9 @@ impl Workspace {
                         tab.loading = false;
                     }
                 }
-                (Target::Page(id), Outcome::Page { rows, total }) => {
+                (Target::Page(id, started), Outcome::Page { mut rows, total }) => {
+                    // Include queueing, fetching the count and delivery back to the UI.
+                    rows.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
                     if let Some(tab) = self.tab_mut(id) {
                         tab.loading = false;
                         if tab.has_edits() {
@@ -668,7 +670,7 @@ impl Workspace {
                         tab.total = total;
                     }
                 }
-                (Target::Page(id), Outcome::Failed(e)) => {
+                (Target::Page(id, _), Outcome::Failed(e)) => {
                     if let Some(tab) = self.tab_mut(id) {
                         tab.error = Some(e);
                         tab.loading = false;
@@ -1313,7 +1315,14 @@ mod flow_tests {
         let sql = Driver::Sqlite.page_sql_with_keys(&page_query(tab, 1000).unwrap(), &tab.page_keys()).0;
         assert!(sql.contains(r#"ORDER BY "team" ASC, "score" DESC, "k" ASC"#));
         ws.go_page(id, 1);
+        // Simulate waiting behind an earlier query before the worker returns the page.
+        for target in ws.pending.values_mut() {
+            if let Target::Page(_, started) = target {
+                *started -= std::time::Duration::from_secs(1);
+            }
+        }
         wait(&mut ws, |w| !w.busy());
+        assert!(ws.tab(id).unwrap().page.as_ref().unwrap().elapsed_ms >= 1000.0);
         assert_eq!(ws.tab(id).unwrap().page.as_ref().unwrap().text(0, 0), "b");
         click(&mut ws, 2, true);
         assert_eq!(ws.tab(id).unwrap().sort, [("team".to_string(), true)]);
