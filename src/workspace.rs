@@ -193,9 +193,15 @@ pub struct Workspace {
     pub tabs: Vec<Tab>,
     pub active: usize,
     pending: HashMap<u64, Target>,
-    next_tab: u64,
     pub page_size: usize,
     pub last_status: Option<String>,
+}
+
+// egui caches editor undo stacks and grid state by tab ID across all connections.
+fn next_tab_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl Workspace {
@@ -214,7 +220,6 @@ impl Workspace {
             tabs: Vec::new(),
             active: 0,
             pending: HashMap::new(),
-            next_tab: 1,
             page_size,
             last_status: None,
         };
@@ -292,8 +297,7 @@ impl Workspace {
             self.tabs[i].view = view;
             return;
         }
-        let id = self.next_tab;
-        self.next_tab += 1;
+        let id = next_tab_id();
         let mut tab = Tab::new(
             id,
             t.name.clone(),
@@ -309,8 +313,7 @@ impl Workspace {
     }
 
     pub fn new_query(&mut self, sql: &str) {
-        let id = self.next_tab;
-        self.next_tab += 1;
+        let id = next_tab_id();
         let n = self.tabs.iter().filter(|t| t.is_query()).count() + 1;
         let mut tab = Tab::new(id, format!("Query {}", n), TabKind::Query);
         tab.sql = sql.to_string();
@@ -926,6 +929,18 @@ mod flow_tests {
         assert!(ws.tables_loading && ws.tables_error.is_none());
         wait(&mut ws, |w| !w.busy());
         assert!(ws.tables.is_empty() && !ws.tables_loading && ws.tables_error.is_none());
+    }
+
+    #[test]
+    fn editor_ids_are_unique_across_sessions() {
+        let mut cfg = ConnConfig::new(1, Driver::Sqlite);
+        cfg.path = ":memory:".into();
+        let open = || {
+            let mut ws = Workspace::open(cfg.clone(), &egui::Context::default(), 100);
+            ws.new_query("");
+            ws.active_tab().unwrap().id
+        };
+        assert_ne!(open(), open());
     }
 
     #[test]
