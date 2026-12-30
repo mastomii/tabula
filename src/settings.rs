@@ -18,10 +18,11 @@ pub(crate) enum Section {
     Data,
     Security,
     Storage,
+    Updates,
 }
 
 impl Section {
-    const ALL: [Section; 4] = [Section::Appearance, Section::Data, Section::Security, Section::Storage];
+    const ALL: [Section; 5] = [Section::Appearance, Section::Data, Section::Security, Section::Storage, Section::Updates];
 
     fn label(self) -> &'static str {
         match self {
@@ -29,6 +30,7 @@ impl Section {
             Section::Data => "Data",
             Section::Security => "Security",
             Section::Storage => "Storage",
+            Section::Updates => "Updates",
         }
     }
 
@@ -127,7 +129,7 @@ enum Outcome {
     Remove,
 }
 
-fn spawn<T: Send + 'static>(ctx: &egui::Context, work: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
+pub(crate) fn spawn<T: Send + 'static>(ctx: &egui::Context, work: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
     let (tx, rx) = channel();
     let ctx = ctx.clone();
     std::thread::spawn(move || {
@@ -326,6 +328,7 @@ impl App {
                         Section::Data => data(ui, pal, &mut saved.settings),
                         Section::Security => action = security(ui, pal, saved, st),
                         Section::Storage => storage(ui, pal, protected),
+                        Section::Updates => self.updates.settings(ui, pal),
                     }
                 });
             });

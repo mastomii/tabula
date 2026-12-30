@@ -16,6 +16,7 @@ mod png;
 mod settings;
 mod store;
 mod theme;
+mod updates;
 mod views;
 mod widgets;
 mod workspace;
@@ -188,6 +189,7 @@ enum Cmd {
 #[cfg_attr(test, derive(Default))]
 struct App {
     saved: Saved,
+    updates: updates::Updates,
     workspaces: Vec<Workspace>,
     current: Option<usize>,
     dialog: Option<Dialog>,
@@ -226,6 +228,7 @@ impl App {
         }
         App {
             saved,
+            updates: updates::Updates::default(),
             workspaces: Vec::new(),
             current: None,
             dialog: None,
@@ -785,6 +788,7 @@ impl eframe::App for App {
         self.run_cmds(ctx, cmds);
         self.dialogs(ctx, &pal);
         self.finder_ui(ctx, &pal);
+        self.updates.show(ctx, &pal);
         if self.shot.is_none()
             && ctx.input(|i| i.viewport().close_requested())
             && (0..self.workspaces.len()).any(|i| !self.can_close_workspace(i))
