@@ -17,6 +17,60 @@ pub struct GridState {
     pub sel: Option<(usize, usize)>,
     pub editing: Option<Editing>,
     scroll_to: Option<usize>,
+    hidden: BTreeSet<usize>,
+    schema: Option<egui::Id>,
+}
+
+impl GridState {
+    // Selection, edits and sorting always use physical result-set indexes.
+    fn visible_columns(&mut self, columns: &[String]) -> Vec<usize> {
+        let schema = egui::Id::new(columns);
+        if self.schema != Some(schema) {
+            self.schema = Some(schema);
+            self.hidden.clear();
+        }
+        (0..columns.len()).filter(|c| !self.hidden.contains(c)).collect()
+    }
+
+    fn can_hide(&self, ncol: usize) -> bool {
+        self.editing.is_none() && self.hidden.len() + 1 < ncol
+    }
+
+    fn hide(&mut self, c: usize, ncol: usize) {
+        if c >= ncol || !self.can_hide(ncol) {
+            return;
+        }
+        self.hidden.insert(c);
+        if let Some((r, selected)) = self.sel {
+            if selected == c {
+                let next = (c + 1..ncol).chain((0..c).rev()).find(|i| !self.hidden.contains(i));
+                self.sel = next.map(|i| (r, i));
+            }
+        }
+    }
+
+    fn column_menu(&mut self, ui: &mut egui::Ui, columns: &[String]) {
+        ui.set_min_width(160.0);
+        ui.set_max_width(320.0);
+        let can_reset = self.editing.is_none() && !self.hidden.is_empty();
+        if ui.add_enabled(can_reset, egui::Button::new("Show all columns")).clicked() {
+            self.hidden.clear();
+        }
+        ui.separator();
+        egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+            for (c, name) in columns.iter().enumerate() {
+                let mut shown = !self.hidden.contains(&c);
+                let enabled = if shown { self.can_hide(columns.len()) } else { self.editing.is_none() };
+                if ui.add_enabled(enabled, egui::Checkbox::new(&mut shown, name)).changed() {
+                    if shown {
+                        self.hidden.remove(&c);
+                    } else {
+                        self.hide(c, columns.len());
+                    }
+                }
+            }
+        });
+    }
 }
 
 #[cfg_attr(test, derive(Default))]
@@ -143,12 +197,14 @@ pub fn show(
         }
     }
 
-    keyboard(ui, rs, state, &mut edits, editable, nrows, ncol, &mut events);
+    let visible = state.visible_columns(&rs.columns);
+    keyboard(ui, rs, state, &mut edits, editable, nrows, &visible, &mut events);
 
     // Column widths from the header and the first rows.
     let char_w = opts.font * 0.56;
-    let widths: Vec<f32> = (0..ncol)
-        .map(|c| {
+    let widths: Vec<f32> = visible
+        .iter()
+        .map(|&c| {
             let mut chars = rs.columns[c].chars().count() + 3;
             for row in rs.rows.iter().take(60) {
                 if let Some(cell) = row.get(c) {
@@ -182,6 +238,7 @@ pub fn show(
                 line,
             );
             let mut tb = TableBuilder::new(ui)
+                .id_salt(&visible)
                 .striped(false)
                 .resizable(true)
                 .cell_layout(egui::Layout::left_to_right(Align::Center))
@@ -197,8 +254,17 @@ pub fn show(
                 tb = tb.scroll_to_row(r, None);
             }
             tb.header(header_h, |mut header| {
-                header.col(|ui| grid_lines(ui.painter(), ui.max_rect()));
-                for c in 0..ncol {
+                header.col(|ui| {
+                    grid_lines(ui.painter(), ui.max_rect());
+                    ui.spacing_mut().interact_size.y = header_h - 4.0;
+                    ui.spacing_mut().button_padding = egui::vec2(5.0, 2.0);
+                    let color = if state.hidden.is_empty() { pal.dim } else { pal.accent };
+                    ui.add_space(5.0);
+                    ui.menu_button(RichText::new("☰").color(color), |ui| state.column_menu(ui, &rs.columns))
+                        .response
+                        .on_hover_text("Show or hide columns");
+                });
+                for &c in &visible {
                     header.col(|ui| {
                         let cell = ui.max_rect();
                         let hit = crate::widgets::hand(ui.interact(cell, opts.id.with(("hdr", c)), egui::Sense::click()));
@@ -264,6 +330,13 @@ pub fn show(
                         if hit.clicked() {
                             events.push(GridEvent::Sort(c, opts.multi_sort && ui.input(|i| i.modifiers.shift)));
                         }
+                        hit.context_menu(|ui| {
+                            if ui.add_enabled(state.can_hide(ncol), egui::Button::new("Hide column")).clicked() {
+                                state.hide(c, ncol);
+                                ui.close_menu();
+                            }
+                            ui.menu_button("Columns", |ui| state.column_menu(ui, &rs.columns));
+                        });
                     });
                 }
             })
@@ -293,7 +366,7 @@ pub fn show(
                             );
                         });
                     });
-                    for c in 0..ncol {
+                    for &c in &visible {
                         let (rect, resp) = row.col(|ui| {
                             let cell_rect = ui.max_rect();
                             let changed =
@@ -456,7 +529,7 @@ pub fn show(
                 if let Some(e) = edits.as_mut() {
                     let row: Vec<Option<Cell>> = (0..ncol).map(|c| cell_at(rs, Some(e), r, c).cloned()).collect();
                     e.inserted.push(row);
-                    state.sel = Some((base_rows + e.inserted.len() - 1, 0));
+                    state.sel = Some((base_rows + e.inserted.len() - 1, visible[0]));
                     state.scroll_to = state.sel.map(|s| s.0);
                 }
             }
@@ -476,7 +549,7 @@ pub fn finish_edit(state: &mut GridState, edits: &mut Edits, rs: &ResultSet) {
 pub fn add_row(state: &mut GridState, edits: &mut Edits, rs: &ResultSet) {
     edits.inserted.push(vec![None; rs.columns.len()]);
     let r = rs.rows.len() + edits.inserted.len() - 1;
-    state.sel = Some((r, 0));
+    state.sel = state.visible_columns(&rs.columns).first().map(|&c| (r, c));
     state.scroll_to = Some(r);
 }
 
@@ -538,7 +611,7 @@ fn keyboard(
     edits: &mut Option<&mut Edits>,
     editable: bool,
     nrows: usize,
-    ncol: usize,
+    visible: &[usize],
     events: &mut Vec<GridEvent>,
 ) {
     // Only when nothing else (a text field) has keyboard focus.
@@ -570,11 +643,10 @@ fn keyboard(
     if down && r + 1 < nrows {
         nr = r + 1;
     }
-    if left && c > 0 {
-        nc = c - 1;
-    }
-    if (right || tab) && c + 1 < ncol {
-        nc = c + 1;
+    if left {
+        nc = visible.iter().rev().copied().find(|&i| i < c).unwrap_or(c);
+    } else if right || tab {
+        nc = visible.iter().copied().find(|&i| i > c).unwrap_or(c);
     }
     if (nr, nc) != (r, c) {
         state.sel = Some((nr, nc));
@@ -659,6 +731,64 @@ pub fn tint(c: Color32, a: f32) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hiding_columns_keeps_a_visible_selection_and_resets_on_schema_change() {
+        let columns = vec!["id".to_owned(), "name".to_owned(), "id".to_owned()];
+        let mut state = GridState { sel: Some((5, 2)), ..Default::default() };
+        assert_eq!(state.visible_columns(&columns), [0, 1, 2]);
+        state.hide(0, 3);
+        assert_eq!(state.sel, Some((5, 2)));
+        state.hide(2, 3);
+        state.hide(1, 3);
+        assert_eq!(state.visible_columns(&columns), [1]);
+        assert_eq!(state.sel, Some((5, 1)));
+        let rs = ResultSet { columns, ..Default::default() };
+        let mut edits = Edits::default();
+        add_row(&mut state, &mut edits, &rs);
+        assert_eq!(state.sel, Some((0, 1)));
+        assert_eq!(edits.inserted[0].len(), 3);
+        assert_eq!(state.visible_columns(&["key".into(), "value".into()]), [0, 1]);
+    }
+
+    #[test]
+    fn keyboard_skips_hidden_columns_and_edits_the_original_cell() {
+        let rs = ResultSet {
+            columns: vec!["a".into(), "b".into(), "c".into()],
+            rows: vec![vec![Cell::Int(10), Cell::Int(20), Cell::Int(30)]],
+            ..Default::default()
+        };
+        let mut state = GridState { sel: Some((0, 0)), ..Default::default() };
+        state.visible_columns(&rs.columns);
+        state.hide(1, 3);
+        let visible = state.visible_columns(&rs.columns);
+        let mut edits = Edits::default();
+        for (key, col) in
+            [(egui::Key::ArrowRight, 2), (egui::Key::ArrowLeft, 0), (egui::Key::Tab, 2), (egui::Key::F2, 2)]
+        {
+            let mut input = egui::RawInput::default();
+            input.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = egui::Context::default().run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    keyboard(ui, &rs, &mut state, &mut Some(&mut edits), true, 1, &visible, &mut Vec::new());
+                });
+            });
+            assert_eq!(state.sel, Some((0, col)));
+        }
+        state.hide(2, 3);
+        assert_eq!(state.visible_columns(&rs.columns), [0, 2]);
+        let ed = state.editing.as_mut().unwrap();
+        assert_eq!(ed.text, "30");
+        ed.text = "31".into();
+        finish_edit(&mut state, &mut edits, &rs);
+        assert_eq!(edits.changed[&(0, 2)], Cell::Text("31".into()));
+    }
 
     #[test]
     fn csv_quotes_when_needed() {
