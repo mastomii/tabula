@@ -18,10 +18,11 @@ pub(crate) enum Section {
     Data,
     Security,
     Storage,
+    Updates,
 }
 
 impl Section {
-    const ALL: [Section; 4] = [Section::Appearance, Section::Data, Section::Security, Section::Storage];
+    const ALL: [Section; 5] = [Section::Appearance, Section::Data, Section::Security, Section::Storage, Section::Updates];
 
     fn label(self) -> &'static str {
         match self {
@@ -29,6 +30,7 @@ impl Section {
             Section::Data => "Data",
             Section::Security => "Security",
             Section::Storage => "Storage",
+            Section::Updates => "Updates",
         }
     }
 
@@ -127,7 +129,7 @@ enum Outcome {
     Remove,
 }
 
-fn spawn<T: Send + 'static>(ctx: &egui::Context, work: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
+pub(crate) fn spawn<T: Send + 'static>(ctx: &egui::Context, work: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
     let (tx, rx) = channel();
     let ctx = ctx.clone();
     std::thread::spawn(move || {
@@ -292,6 +294,7 @@ impl App {
         self.finish_password_job(st);
         let mut keep = true;
         let mut action = None;
+        let before_update = self.saved.settings.auto_update;
         let before_page = self.saved.settings.page_size;
         let protected = self.saved.protected();
         let saved = &mut self.saved;
@@ -326,6 +329,7 @@ impl App {
                         Section::Data => data(ui, pal, &mut saved.settings),
                         Section::Security => action = security(ui, pal, saved, st),
                         Section::Storage => storage(ui, pal, protected),
+                        Section::Updates => self.updates.settings(ui, pal, &mut saved.settings.auto_update),
                     }
                 });
             });
@@ -349,7 +353,7 @@ impl App {
             self.lock_requested = true;
             keep = false;
         }
-        if !keep {
+        if !keep || before_update != self.saved.settings.auto_update {
             self.persist();
         }
         keep
@@ -415,15 +419,30 @@ impl App {
     }
 
     /// Seal the connections, close everything that used them, and show the lock screen.
-    pub(crate) fn lock_now(&mut self) {
+    pub(crate) fn lock_now(&mut self, ctx: &egui::Context) {
+        let Some(vault) = store::master(&self.saved) else { return };
+        let work = self.seal_drafts(vault).transpose();
         match store::lock_now(&mut self.saved) {
             Ok(()) => {
+                // Drop editor undo stacks and syntax highlighting caches with the sessions.
+                ctx.memory_mut(|m| {
+                    m.data.clear();
+                    m.caches = Default::default();
+                    m.close_popup();
+                });
+                if work.is_some() {
+                    self.sealed_work = work;
+                }
+                if let Some(job) = self.export_job.take() {
+                    job.cancel();
+                }
                 self.workspaces.clear();
                 self.current = None;
                 self.dialog = None;
                 self.finder = None;
                 self.lock_ui = LockUi::default();
                 self.status = "Locked".into();
+                ctx.request_repaint();
             }
             Err(e) => self.status = format!("Could not lock: {}", e),
         }
@@ -448,7 +467,7 @@ impl App {
         let limit = f64::from(self.saved.settings.auto_lock) * 60.0;
         let idle = now - self.last_active;
         if idle >= limit {
-            self.lock_now();
+            self.lock_now(ctx);
         } else {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(limit - idle + 0.5));
         }
@@ -667,6 +686,7 @@ impl App {
         if start_over {
             match store::reset(&mut self.saved) {
                 Ok(()) => {
+                    self.sealed_work = None;
                     self.lock_ui = LockUi::default();
                     self.status = format!(
                         "Started over. The encrypted connections were kept as {}",
@@ -736,6 +756,11 @@ fn data(ui: &mut egui::Ui, pal: &Palette, s: &mut store::Settings) {
     section(ui, pal, "Data");
     ui.add_space(4.0);
     egui::Grid::new("settings-data").num_columns(2).spacing([18.0, 12.0]).show(ui, |ui| {
+        field_label(ui, pal, "Row density");
+        if let Some(index) = segmented(ui, pal, &["Comfortable", "Compact"], usize::from(s.compact_rows)) {
+            s.compact_rows = index == 1;
+        }
+        ui.end_row();
         field_label(ui, pal, "Rows per page");
         hand(
             egui::ComboBox::from_id_salt("page-size")

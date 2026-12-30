@@ -3,6 +3,7 @@
 // freezes the window. The UI sends `Job`s and polls for `Reply`s.
 
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use std::collections::BTreeMap;
@@ -427,6 +428,7 @@ impl Driver {
             Cell::Int(v) => v.to_string(),
             Cell::Real(v) => v.to_string(),
             Cell::Text(s) => self.quote_str(s),
+            Cell::Blob(_) => cell.display_exact(),
         }
     }
 
@@ -458,13 +460,22 @@ impl Driver {
     }
 
     /// The SELECT for one page of a table, and the matching COUNT(*).
+    #[cfg(test)]
     pub fn page_sql(self, q: &PageQuery) -> (String, String) {
+        self.page_sql_with_keys(q, &[])
+    }
+
+    /// Secondary SQL sorts and primary-key tie breakers follow the leading column.
+    pub fn page_sql_with_keys(self, q: &PageQuery, keys: &[(String, bool)]) -> (String, String) {
         let from = self.qualified(&q.schema, &q.table);
         let filter = q.filter.as_ref().map(|w| format!(" WHERE {}", w)).unwrap_or_default();
-        let order = q
+        let columns = q
             .order
-            .as_ref()
-            .map(|(c, asc)| format!(" ORDER BY {} {}", self.quote_ident(c), if *asc { "ASC" } else { "DESC" }));
+            .iter()
+            .chain(keys)
+            .map(|(c, asc)| format!("{} {}", self.quote_ident(c), if *asc { "ASC" } else { "DESC" }))
+            .collect::<Vec<_>>();
+        let order = (!columns.is_empty()).then(|| format!(" ORDER BY {}", columns.join(", ")));
         let select = match self.paging() {
             Paging::OffsetFetch => format!(
                 "SELECT * FROM {}{}{} OFFSET {} ROWS FETCH NEXT {} ROWS ONLY",
@@ -655,6 +666,8 @@ pub struct ConnConfig {
     /// Reach the database through an SSH server (a local port forward).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh: Option<SshConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) history: Option<crate::history::History>,
 }
 
 fn yes() -> bool {
@@ -763,6 +776,7 @@ impl ConnConfig {
             safe_mode: true,
             params: BTreeMap::new(),
             ssh: None,
+            history: None,
         }
     }
 
@@ -1192,8 +1206,15 @@ fn percent_decode(s: &str) -> String {
 
 // --- results ------------------------------------------------------------------------------
 
+#[derive(Clone, Debug)]
+pub enum Continuation {
+    BigQuery { job: serde_json::Value, fields: Vec<serde_json::Value>, token: String },
+    DynamoDb(String),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ResultSet {
+    pub more: Option<Continuation>,
     pub columns: Vec<String>,
     pub rows: Vec<Vec<Cell>>,
     /// Rows changed by a statement that returns no rows.
@@ -1203,8 +1224,15 @@ pub struct ResultSet {
 }
 
 impl ResultSet {
+    pub fn row_label(&self) -> String {
+        let n = self.rows.len();
+        let unit = if n == 1 { "row" } else { "rows" };
+        let suffix = if self.more.is_some() { " (partial)" } else { "" };
+        format!("{n} {unit}{suffix}")
+    }
+
     pub fn has_rows(&self) -> bool {
-        !self.columns.is_empty()
+        !self.columns.is_empty() || self.more.is_some()
     }
 
     pub fn cell(&self, row: usize, col: usize) -> Option<&Cell> {
@@ -1256,12 +1284,25 @@ pub struct ColumnInfo {
 #[derive(Clone, Debug, Default)]
 pub struct TableInfo {
     pub columns: Vec<ColumnInfo>,
+    /// Explicit single-column foreign keys in the same schema, keyed by source column.
+    pub references: BTreeMap<String, (String, String)>,
     /// (name, definition)
     pub indexes: Vec<(String, String)>,
+    pub index_error: Option<String>,
     pub ddl: String,
 }
 
 impl TableInfo {
+    /// Some engines can still provide columns and DDL when their index catalog is inaccessible.
+    pub(crate) fn read_indexes(&mut self, result: Result<ResultSet, String>) {
+        self.indexes.clear();
+        self.index_error = None;
+        match result {
+            Ok(rows) => self.indexes.extend((0..rows.rows.len()).map(|i| (rows.text(i, 0), rows.text(i, 1)))),
+            Err(e) => self.index_error = Some(e),
+        }
+    }
+
     pub fn pk_columns(&self) -> Vec<String> {
         self.columns.iter().filter(|c| c.pk).map(|c| c.name.clone()).collect()
     }
@@ -1303,15 +1344,31 @@ impl Backend {
     }
 
     /// One page of a table and its total row count when known.
-    pub fn page(&mut self, q: &PageQuery) -> Result<(ResultSet, Option<u64>), String> {
+    pub fn page(
+        &mut self,
+        mut q: PageQuery,
+        keys: &[(String, bool)],
+        count_rows: bool,
+    ) -> Result<(ResultSet, Option<u64>), String> {
         if self.driver.paging() == Paging::Native {
             let started = Instant::now();
-            let (mut rs, total) = self.engine.browse(q)?;
+            let (mut rs, total) = self.engine.browse(&q)?;
             rs.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
             return Ok((rs, total));
         }
-        let (select, count) = self.driver.page_sql(q);
-        let rows = self.run(&select)?;
+        let limit = q.limit;
+        if !count_rows {
+            q.limit += 1;
+        }
+        let (select, count) = self.driver.page_sql_with_keys(&q, keys);
+        let mut rows = self.run(&select)?;
+        if !count_rows {
+            // A full last page and a page with a successor differ by one probe row.
+            let total = (rows.rows.len() <= limit && (q.offset == 0 || !rows.rows.is_empty()))
+                .then_some((q.offset + rows.rows.len()) as u64);
+            rows.rows.truncate(limit);
+            return Ok((rows, total));
+        }
         let total = self.run(&count).ok().and_then(|c| c.cell(0, 0).and_then(|v| v.display().parse().ok()));
         Ok((rows, total))
     }
@@ -1457,6 +1514,49 @@ pub fn is_read_only(sql: &str) -> bool {
 
 // --- worker -------------------------------------------------------------------------------
 
+/// A fresh control for each script. Never share an interrupt with the next job on the connection.
+#[derive(Clone, Default)]
+pub struct ScriptControl(Arc<Mutex<ScriptState>>);
+
+#[derive(Default)]
+enum ScriptState {
+    #[default]
+    Queued,
+    Running(Option<rusqlite::InterruptHandle>),
+    CancelRequested,
+    Finished,
+}
+
+impl ScriptControl {
+    /// Current status and, while cancellation is possible, what it can stop.
+    pub fn status(&self) -> (&'static str, Option<&'static str>) {
+        match &*self.0.lock().unwrap() {
+            ScriptState::Queued => ("Queued", Some("Remove this query from the queue")),
+            ScriptState::Running(Some(_)) => ("Running…", Some("Interrupt SQLite and skip remaining statements")),
+            ScriptState::Running(None) => ("Running…", Some("Stop after the current statement finishes")),
+            ScriptState::CancelRequested => ("Cancel requested…", None),
+            ScriptState::Finished => ("Finishing…", None),
+        }
+    }
+
+    /// True if the request was still queued and can be detached from its tab immediately.
+    pub fn cancel(&self) -> bool {
+        let mut state = self.0.lock().unwrap();
+        let queued = matches!(*state, ScriptState::Queued);
+        match &*state {
+            ScriptState::Running(Some(handle)) => handle.interrupt(),
+            ScriptState::Finished | ScriptState::CancelRequested => return false,
+            _ => {}
+        }
+        *state = ScriptState::CancelRequested;
+        queued
+    }
+
+    fn canceled(&self) -> bool {
+        matches!(*self.0.lock().unwrap(), ScriptState::CancelRequested)
+    }
+}
+
 pub enum Job {
     Connect,
     Tables,
@@ -1465,10 +1565,13 @@ pub enum Job {
         table: String,
     },
     /// A page of table data plus its total row count.
-    Page(PageQuery),
+    Page { query: PageQuery, keys: Vec<(String, bool)>, count_rows: bool },
+    Export(Box<crate::export::TableExport>),
+    More(Arc<ResultSet>),
     /// Statements run one after another; stops at the first error.
     Script {
         statements: Vec<String>,
+        control: ScriptControl,
     },
     /// Statements run inside one transaction; rolled back on error.
     Apply {
@@ -1477,11 +1580,13 @@ pub enum Job {
 }
 
 pub enum Outcome {
+    Exported,
+    More(ResultSet),
     Connected { version: String },
     Tables(Vec<TableRef>),
     Info(TableInfo),
     Page { rows: ResultSet, total: Option<u64> },
-    Script { results: Vec<ResultSet>, error: Option<String> },
+    Script { results: Vec<ResultSet>, error: Option<String>, canceled: bool },
     Applied { affected: u64 },
     Failed(String),
 }
@@ -1546,6 +1651,9 @@ fn worker(cfg: ConnConfig, jobs: Receiver<(u64, Job)>, replies: Sender<Reply>, c
 }
 
 fn handle(cfg: &ConnConfig, backend: &mut Option<Backend>, job: Job) -> Outcome {
+    if matches!(&job, Job::Script { control, .. } if control.canceled()) {
+        return Outcome::Script { results: Vec::new(), error: None, canceled: true };
+    }
     if backend.is_none() {
         match Backend::connect(cfg) {
             Ok(b) => *backend = Some(b),
@@ -1557,20 +1665,50 @@ fn handle(cfg: &ConnConfig, backend: &mut Option<Backend>, job: Job) -> Outcome 
         Job::Connect => Ok(Outcome::Connected { version: b.version.clone() }),
         Job::Tables => b.tables().map(Outcome::Tables),
         Job::Info { schema, table } => b.table_info(&schema, &table).map(Outcome::Info),
-        Job::Page(q) => b.page(&q).map(|(rows, total)| Outcome::Page { rows, total }),
-        Job::Script { statements } => {
+        Job::Page { query, keys, count_rows } => {
+            b.page(query, &keys, count_rows).map(|(rows, total)| Outcome::Page { rows, total })
+        }
+        Job::More(previous) => {
+            let started = Instant::now();
+            b.engine.more(&previous).map(|mut next| {
+                next.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                Outcome::More(next)
+            })
+        }
+        Job::Export(export) => {
+            export.run(b);
+            Ok(Outcome::Exported)
+        }
+        Job::Script { statements, control } => {
+            {
+                let mut state = control.0.lock().unwrap();
+                if matches!(*state, ScriptState::Queued) {
+                    *state = ScriptState::Running(b.engine.interrupt_handle());
+                }
+            }
             let mut results = Vec::new();
             let mut error = None;
+            let mut canceled = false;
             for s in statements {
+                if control.canceled() {
+                    canceled = true;
+                    break;
+                }
                 match b.run(&s) {
                     Ok(rs) => results.push(rs),
+                    Err(e) if e == "interrupted" && control.canceled() => {
+                        canceled = true;
+                        break;
+                    }
                     Err(e) => {
                         error = Some(e);
                         break;
                     }
                 }
             }
-            Ok(Outcome::Script { results, error })
+            // Revoke the handle before the serial worker picks up another job, including an export.
+            *control.0.lock().unwrap() = ScriptState::Finished;
+            Ok(Outcome::Script { results, error, canceled })
         }
         Job::Apply { statements } => b.apply(&statements).map(|affected| Outcome::Applied { affected }),
     };
@@ -1595,6 +1733,37 @@ fn handle(cfg: &ConnConfig, backend: &mut Option<Backend>, job: Job) -> Outcome 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cooperative_cancel_keeps_the_current_result_and_skips_later_statements() {
+        struct Cooperative(ScriptControl);
+        impl Engine for Cooperative {
+            fn version(&self) -> String {
+                String::new()
+            }
+            fn run(&mut self, query: &str) -> Result<ResultSet, String> {
+                assert_eq!(query, "first");
+                assert!(!self.0.cancel());
+                Ok(ResultSet::default())
+            }
+            fn tables(&mut self) -> Result<Vec<TableRef>, String> {
+                unreachable!()
+            }
+            fn table_info(&mut self, _: &str, _: &str) -> Result<TableInfo, String> {
+                unreachable!()
+            }
+        }
+        let control = ScriptControl::default();
+        let mut backend = Some(Backend {
+            driver: Driver::Postgres,
+            engine: Box::new(Cooperative(control.clone())),
+            version: String::new(),
+            _tunnel: None,
+        });
+        let job = Job::Script { statements: vec!["first".into(), "second".into()], control };
+        let outcome = handle(&blank(), &mut backend, job);
+        assert!(matches!(outcome, Outcome::Script { results, canceled: true, error: None } if results.len() == 1));
+    }
+
     #[test]
     fn url_ssh_hop() {
         let mut c = ConnConfig::new(1, Driver::Postgres);
@@ -1778,6 +1947,7 @@ mod tests {
             safe_mode: false,
             params: Default::default(),
             ssh: None,
+            history: None,
         };
         let mut b = Backend::connect(&cfg).unwrap();
         b.run("CREATE TABLE p (id INTEGER PRIMARY KEY, name TEXT NOT NULL, price REAL)").unwrap();

@@ -788,7 +788,7 @@ impl Engine for Mongo {
             Bson::Document(d) if d.is_empty() => format!("db.createCollection({})", name),
             other => format!("db.createCollection({}, {})", name, json_text(&other)),
         };
-        Ok(TableInfo { columns, indexes, ddl })
+        Ok(TableInfo { columns, indexes, ddl, ..Default::default() })
     }
 
     fn browse(&mut self, q: &PageQuery) -> Result<(ResultSet, Option<u64>), String> {

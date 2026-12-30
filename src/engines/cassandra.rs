@@ -458,7 +458,7 @@ impl Engine for Cassandra {
                 (idx.text(i, 0), format!("{} ({}){}", idx.text(i, 1), target, custom))
             })
             .collect();
-        Ok(TableInfo { columns: cols.into_iter().map(|c| c.info).collect(), indexes, ddl })
+        Ok(TableInfo { columns: cols.into_iter().map(|c| c.info).collect(), indexes, ddl, ..Default::default() })
     }
 
     /// `SELECT * FROM <table>`. CQL has no OFFSET, so skipped rows are paged through and dropped;

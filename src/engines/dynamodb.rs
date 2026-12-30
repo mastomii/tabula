@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use super::{json_cell, util, Engine};
 use crate::db::Cell;
-use crate::driver::{first_keyword, ColumnInfo, ConnConfig, PageQuery, RelKind, ResultSet, TableInfo, TableRef};
+use crate::driver::{first_keyword, ColumnInfo, ConnConfig, Continuation, PageQuery, RelKind, ResultSet, TableInfo, TableRef};
 
 /// Most items `run` collects before it stops following NextToken.
 const MAX_ROWS: usize = 10_000;
@@ -252,18 +252,14 @@ impl DynamoDb {
             self.marks.remove(0);
         }
     }
-}
 
-impl Engine for DynamoDb {
-    fn version(&self) -> String {
-        format!("DynamoDB ({})", self.aws.region)
-    }
-
-    /// One PartiQL statement. Writes report one affected item: PartiQL DML targets a single item.
-    fn run(&mut self, query: &str) -> Result<ResultSet, String> {
-        self.marks.clear();
+    fn query_pages(
+        &self,
+        query: &str,
+        mut token: Option<String>,
+        columns: &[String],
+    ) -> Result<ResultSet, String> {
         let mut items = Vec::new();
-        let mut token: Option<String> = None;
         for _ in 0..MAX_SKIP_REQUESTS {
             let mut body = json!({ "Statement": query });
             if let Some(t) = &token {
@@ -281,7 +277,31 @@ impl Engine for DynamoDb {
         if items.is_empty() && first_keyword(query) != "SELECT" {
             return Ok(ResultSet { affected: Some(1), ..Default::default() });
         }
-        Ok(items_to_rows(&items, &[]))
+        let mut result = items_to_rows(&items, columns);
+        result.more = token.map(Continuation::DynamoDb);
+        Ok(result)
+    }
+}
+
+impl Engine for DynamoDb {
+    fn version(&self) -> String {
+        format!("DynamoDB ({})", self.aws.region)
+    }
+
+    /// One PartiQL statement. Writes report one affected item: PartiQL DML targets a single item.
+    fn run(&mut self, query: &str) -> Result<ResultSet, String> {
+        self.marks.clear();
+        self.query_pages(query, None, &[])
+    }
+
+    fn more(&mut self, previous: &ResultSet) -> Result<ResultSet, String> {
+        let Some(Continuation::DynamoDb(token)) = &previous.more else {
+            return Err("Missing DynamoDB continuation token.".into());
+        };
+        if first_keyword(&previous.sql) != "SELECT" {
+            return Err("Only SELECT results can be continued.".into());
+        }
+        self.query_pages(&previous.sql, Some(token.clone()), &previous.columns)
     }
 
     fn tables(&mut self) -> Result<Vec<TableRef>, String> {
@@ -511,6 +531,32 @@ fn plain(v: &Value) -> Value {
 mod tests {
     use super::*;
     use crate::driver::Driver;
+
+    #[test]
+    fn load_more_uses_dynamo_token_and_keeps_sparse_columns_in_order() {
+        let first = json!({"Items":vec![json!({"z":{"N":"1"}}); MAX_ROWS],"NextToken":"tok/2"});
+        let (url, requests) = crate::engines::bigquery::tests::serve(vec![
+            (200, "{}".into()),
+            (200, first.to_string()),
+            (200, r#"{"Items":[{"a":{"N":"2"}}]}"#.into()),
+        ]);
+        let mut cfg = ConnConfig::new(1, Driver::DynamoDb);
+        cfg.params.insert("region".into(), "eu-west-1".into());
+        cfg.params.insert("access_key".into(), "AK".into());
+        cfg.params.insert("secret_key".into(), "SK".into());
+        cfg.params.insert("endpoint".into(), url);
+        let mut db = connect(&cfg).unwrap();
+        let sql = "SELECT * FROM t";
+        let mut rs = db.run(sql).unwrap();
+        rs.sql = sql.into();
+        assert_eq!(rs.rows.len(), MAX_ROWS);
+        let next = db.more(&rs).unwrap();
+        assert_eq!(next.columns, ["z", "a"]);
+        assert_eq!(next.rows, [vec![Cell::Null, Cell::Int(2)]]);
+        assert!(next.more.is_none());
+        let body: Value = serde_json::from_str(&requests.try_iter().last().unwrap().1).unwrap();
+        assert_eq!(body, json!({"Statement":sql, "NextToken":"tok/2"}));
+    }
 
     fn example_creds() -> Credentials {
         Credentials {

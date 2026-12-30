@@ -154,14 +154,10 @@ impl Engine for DuckDb {
                 }
             }
         }
-        if let Ok(idx) = self.run(&format!(
+        info.read_indexes(self.run(&format!(
             "SELECT index_name, COALESCE(sql, '') FROM duckdb_indexes() WHERE {} ORDER BY index_name",
             own
-        )) {
-            for i in 0..idx.rows.len() {
-                info.indexes.push((idx.text(i, 0), idx.text(i, 1)));
-            }
-        }
+        )));
         let view = format!("database_name = {c} AND schema_name = {s} AND view_name = {t}");
         info.ddl = self
             .run(&format!(

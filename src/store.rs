@@ -23,9 +23,11 @@ use crate::lock::{Sealed, Vault};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub auto_update: bool,
     pub dark: bool,
     pub ui_font: f32,
     pub data_font: f32,
+    pub compact_rows: bool,
     pub editor_font: f32,
     pub page_size: usize,
     pub show_views: bool,
@@ -39,9 +41,11 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            auto_update: false,
             dark: true,
             ui_font: 13.0,
             data_font: 13.0,
+            compact_rows: false,
             editor_font: 14.0,
             page_size: 300,
             show_views: true,
@@ -157,7 +161,7 @@ pub fn data_dir() -> PathBuf {
 
 /// Portable mode: a `data` folder next to the executable holds the connections and settings,
 /// so the whole folder can be carried around. The portable zip ships with that folder.
-fn portable_dir() -> Option<PathBuf> {
+pub(crate) fn portable_dir() -> Option<PathBuf> {
     let dir = std::env::current_exe().ok()?.parent()?.join("data");
     dir.is_dir().then_some(dir)
 }
@@ -538,6 +542,7 @@ pub fn sample_connection(id: u64) -> Result<ConnConfig, String> {
         safe_mode: false,
         params: Default::default(),
         ssh: None,
+        history: None,
     })
 }
 
@@ -600,6 +605,7 @@ pub fn build_sample(path: &std::path::Path) -> Result<(), String> {
                             Cell::Text(s) if s == "true" => rusqlite::types::Value::Integer(1),
                             Cell::Text(s) if s == "false" => rusqlite::types::Value::Integer(0),
                             Cell::Text(s) => rusqlite::types::Value::Text(s.clone()),
+                            Cell::Blob(bytes) => rusqlite::types::Value::Blob(bytes.clone()),
                         })
                         .collect();
                     stmt.execute(rusqlite::params_from_iter(values)).map_err(|e| e.to_string())?;

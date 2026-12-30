@@ -32,3 +32,15 @@ jobs:
         env:
           # Keep test data in a scratch folder instead of the user's own settings.
           TABULA_HOME: ${{ runner.temp }}/tabula-test
+      - name: PostgreSQL and MySQL smoke tests
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        env:
+          TABULA_HOME: ${{ runner.temp }}/tabula-test
+        run: |
+          docker run -d --name tabula-pg -p 127.0.0.1:55432:5432 -e POSTGRES_PASSWORD=tabula postgres:17-alpine
+          docker run -d --name tabula-mysql -p 127.0.0.1:53306:3306 -e MYSQL_ROOT_PASSWORD=tabula mysql:8.4
+          # Wait for TCP, since the temporary initialization servers use local sockets.
+          timeout 90 bash -c 'until docker exec tabula-pg pg_isready -h 127.0.0.1 -U postgres; do sleep 2; done'
+          timeout 90 bash -c 'until docker exec tabula-mysql mysqladmin ping -h 127.0.0.1; do sleep 2; done'
+          cargo test --locked -- --ignored --exact engines::postgres::tests::live_postgres engines::mysql::tests::live_mysql

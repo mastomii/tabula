@@ -2,13 +2,33 @@
 
 use std::time::Duration;
 
-use super::{blob_text, sql_transaction, table_refs, Engine};
+use super::{table_refs, Engine};
 use crate::db::Cell;
 use crate::driver::{ColumnInfo, ConnConfig, Driver, ResultSet, TableInfo, TableRef};
 
 pub struct Sqlite {
     conn: rusqlite::Connection,
     driver: Driver,
+}
+
+/// PRAGMA foreign_key_list returns one row per *component*. Keep the display
+/// labels for all keys, but only navigate explicit, unambiguous scalar references.
+pub(super) fn foreign_keys(info: &mut TableInfo, keys: &ResultSet) {
+    for i in 0..keys.rows.len() {
+        let from = keys.text(i, 3);
+        let Some(c) = info.columns.iter_mut().find(|c| c.name.eq_ignore_ascii_case(&from)) else { continue };
+        let table = keys.text(i, 2);
+        let column = keys.text(i, 4);
+        c.extra = format!("→ {table}({column})");
+        if table.is_empty() || column.is_empty() || keys.opt(i, 0).is_none() || keys.text(i, 1) != "0" {
+            continue;
+        }
+        let ambiguous = (0..keys.rows.len())
+            .any(|j| j != i && (keys.cell(i, 0) == keys.cell(j, 0) || from.eq_ignore_ascii_case(&keys.text(j, 3))));
+        if !ambiguous {
+            info.references.insert(c.name.clone(), (table, column));
+        }
+    }
 }
 
 pub fn connect(cfg: &ConnConfig) -> Result<Box<dyn Engine>, String> {
@@ -23,6 +43,10 @@ pub fn connect(cfg: &ConnConfig) -> Result<Box<dyn Engine>, String> {
 }
 
 impl Engine for Sqlite {
+    fn interrupt_handle(&self) -> Option<rusqlite::InterruptHandle> {
+        Some(self.conn.get_interrupt_handle())
+    }
+
     fn version(&self) -> String {
         format!("{} {}", self.driver.short(), rusqlite::version())
     }
@@ -46,7 +70,7 @@ impl Engine for Sqlite {
                     ValueRef::Integer(n) => Cell::Int(n),
                     ValueRef::Real(f) => Cell::Real(f),
                     ValueRef::Text(t) => Cell::Text(String::from_utf8_lossy(t).into_owned()),
-                    ValueRef::Blob(b) => Cell::Text(blob_text(b)),
+                    ValueRef::Blob(b) => Cell::Blob(b.to_vec()),
                 });
             }
             rs.rows.push(out);
@@ -78,12 +102,7 @@ impl Engine for Sqlite {
             });
         }
         let fks = self.run(&format!("PRAGMA foreign_key_list({})", qt))?;
-        for i in 0..fks.rows.len() {
-            let from = fks.text(i, 3);
-            if let Some(c) = info.columns.iter_mut().find(|c| c.name == from) {
-                c.extra = format!("→ {}({})", fks.text(i, 2), fks.text(i, 4));
-            }
-        }
+        foreign_keys(&mut info, &fks);
         let idx = self.run(&format!(
             "SELECT name, COALESCE(sql, '(automatic)') FROM sqlite_master \
              WHERE type = 'index' AND tbl_name = {} ORDER BY name",
@@ -107,6 +126,74 @@ impl Engine for Sqlite {
     }
 
     fn apply(&mut self, statements: &[String]) -> Result<u64, String> {
-        sql_transaction(self, "BEGIN", statements)
+        // Grid statements target exactly one row. Roll back stale keys along with earlier edits.
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        for sql in statements {
+            let count = tx.execute(sql, []).map_err(|e| format!("{e}\n\nStatement: {sql}"))?;
+            if count != 1 {
+                return Err(format!("Expected to change one row, changed {count}. All edits rolled back.\n\n{sql}"));
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(statements.len() as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::grid::{to_csv, Edits};
+    use crate::workspace::build_commit;
+
+    fn database() -> Sqlite {
+        let mut db = Sqlite { conn: rusqlite::Connection::open_in_memory().unwrap(), driver: Driver::Sqlite };
+        db.run("CREATE TABLE items (k BLOB PRIMARY KEY, v TEXT)").unwrap();
+        db.run("INSERT INTO items VALUES (X'6162', 'binary'), ('ab', 'text'), (zeroblob(40), 'long')").unwrap();
+        db
+    }
+
+    #[test]
+    fn foreign_key_links_skip_composite_implicit_and_ambiguous_targets() {
+        let mut db = database();
+        db.run(
+            "CREATE TABLE child(a,b,c,d,e, FOREIGN KEY(a,b) REFERENCES pair(x,y),
+             FOREIGN KEY(c) REFERENCES items, FOREIGN KEY(d) REFERENCES items(k),
+             FOREIGN KEY(d) REFERENCES other(k), FOREIGN KEY(e) REFERENCES items(k))",
+        )
+        .unwrap();
+        let info = db.table_info("main", "child").unwrap();
+        assert_eq!(info.references.len(), 1);
+        assert_eq!(info.references["e"], ("items".into(), "k".into()));
+    }
+
+    #[test]
+    fn blob_keys_keep_type_and_all_bytes_in_grid_commits_and_csv() {
+        let mut db = database();
+        let page = db.run("SELECT * FROM items ORDER BY rowid").unwrap();
+        assert_eq!(page.rows[0][0], Cell::Blob(b"ab".to_vec()));
+        assert_eq!(page.rows[1][0], Cell::Text("ab".into()));
+        assert!(page.rows[2][0].display().contains('…'));
+        assert!(to_csv(&page).contains(&format!("X'{}'", "00".repeat(40))));
+
+        let mut edits = Edits::default();
+        edits.changed.insert((0, 1), Cell::Text("updated".into()));
+        edits.deleted.insert(2);
+        let sql = build_commit(db.driver, "main", "items", &page, &["k".into()], &edits).unwrap();
+        assert_eq!(db.apply(&sql).unwrap(), 2);
+        let rows = db.run("SELECT * FROM items ORDER BY rowid").unwrap().rows;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], [Cell::Blob(b"ab".to_vec()), Cell::Text("updated".into())]);
+        assert_eq!(rows[1], page.rows[1]);
+    }
+
+    #[test]
+    fn stale_grid_keys_roll_back_the_entire_commit() {
+        let mut db = database();
+        for stale in ["DELETE FROM items WHERE k = 9", "UPDATE items SET v = 'x' WHERE k = 9"] {
+            let sql = ["DELETE FROM items WHERE k = 'ab'".into(), stale.into()];
+            assert!(db.apply(&sql).unwrap_err().contains("changed 0"));
+            assert_eq!(db.run("SELECT count(*) FROM items").unwrap().rows[0][0], Cell::Int(3));
+        }
+        assert_eq!(db.run("DELETE FROM items WHERE k = 9").unwrap().affected, Some(0));
     }
 }

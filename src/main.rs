@@ -3,18 +3,25 @@
 
 mod db;
 mod dialogs;
+mod drafts;
 mod driver;
 mod editor;
 mod engines;
+mod export;
 mod grid;
+mod history;
 mod icons;
+mod inspector;
 mod layout;
 mod lock;
 mod motion;
 mod png;
 mod settings;
+mod sqlfile;
 mod store;
 mod theme;
+mod update_package;
+mod updates;
 mod views;
 mod widgets;
 mod workspace;
@@ -140,6 +147,9 @@ struct Confirm {
 }
 
 enum Dialog {
+    History(history::HistoryUi),
+    Inspect(inspector::Row),
+    Recovered(Vec<drafts::Draft>),
     Connection(ConnDraft),
     Settings(SettingsUi),
     /// A new recovery key, after the master password was reset with the old one.
@@ -157,6 +167,7 @@ struct Finder {
 }
 
 enum FinderItem {
+    Tab(usize),
     Table(TableRef),
     Connection(u64),
     Action(&'static str),
@@ -164,11 +175,16 @@ enum FinderItem {
 
 /// Things a view asks the app to do once drawing is finished.
 enum Cmd {
+    History,
+    Inspect(usize),
     Status(String),
     Commit(u64),
     Run(u64, bool),
-    Export(ResultSet, String),
+    Export(std::sync::Arc<ResultSet>, String),
+    ExportAll(u64),
     NewQuery(String),
+    OpenSql,
+    SaveSql { conn: u64, tab: u64, save_as: bool },
     ImportUrl,
     Reconnect,
     EditConnection(u64),
@@ -183,8 +199,11 @@ enum Cmd {
     ToggleSidebar,
 }
 
+#[cfg_attr(test, derive(Default))]
 struct App {
     saved: Saved,
+    updates: updates::Updates,
+    export_job: Option<export::Progress>,
     workspaces: Vec<Workspace>,
     current: Option<usize>,
     dialog: Option<Dialog>,
@@ -197,6 +216,8 @@ struct App {
     title: String,
     /// The lock screen, shown while the master password has not been entered.
     lock_ui: LockUi,
+    /// In-memory only. Closed sessions are never retained through a lock.
+    sealed_work: Option<Result<lock::Sealed, String>>,
     /// Input time of the last activity, for the automatic lock.
     last_active: f64,
     /// "Lock now" was chosen in a dialog; done once the dialogs are drawn.
@@ -207,9 +228,10 @@ impl App {
     fn new(ctx: &egui::Context, shot: Option<Shot>) -> App {
         install_fonts(ctx);
         egui_extras::install_image_loaders(ctx);
+        let first_run = matches!(store::data_dir().join("connections.json").try_exists(), Ok(false));
         let mut saved = store::load();
         let mut status = "Ready".to_string();
-        if saved.connections.is_empty() && !saved.protected() {
+        if first_run && saved.connections.is_empty() && !saved.protected() {
             // First run: offer something to click right away.
             match store::sample_connection(1) {
                 Ok(c) => {
@@ -221,6 +243,8 @@ impl App {
         }
         App {
             saved,
+            updates: updates::Updates::default(),
+            export_job: None,
             workspaces: Vec::new(),
             current: None,
             dialog: None,
@@ -231,6 +255,7 @@ impl App {
             style_key: None,
             title: String::new(),
             lock_ui: LockUi::default(),
+            sealed_work: None,
             last_active: 0.0,
             lock_requested: false,
         }
@@ -273,8 +298,36 @@ impl App {
         self.current = Some(self.workspaces.len() - 1);
     }
 
-    fn disconnect(&mut self, id: u64) {
+    /// Show the tab that needs attention, including on background connections.
+    fn can_close_workspace(&mut self, i: usize) -> bool {
+        let ws = &mut self.workspaces[i];
+        let Some(index) = ws.tabs.iter().position(|t| t.write_in_flight() || t.has_edits() || t.sql_dirty()) else {
+            return true;
+        };
+        if self.dialog.is_none() {
+            self.current = Some(i);
+            ws.active = index;
+            self.finder = None;
+            let tab = &ws.tabs[index];
+            if tab.sql_dirty() && !tab.write_in_flight() {
+                self.dialog = Some(Dialog::DiscardTab { conn: ws.cfg.id, tab: tab.id });
+                return false;
+            }
+            let message = if tab.write_in_flight() {
+                "Wait for the current operation to finish before closing."
+            } else {
+                "Commit or discard your changes before closing."
+            };
+            self.dialog = Some(Dialog::Message(format!("{} · {}", ws.cfg.name, tab.title), message.into()));
+        }
+        false
+    }
+
+    fn disconnect(&mut self, id: u64) -> bool {
         if let Some(i) = self.ws_index(id) {
+            if !self.can_close_workspace(i) {
+                return false;
+            }
             let name = self.workspaces[i].cfg.name.clone();
             self.workspaces.remove(i);
             self.current = match self.current {
@@ -290,6 +343,7 @@ impl App {
             };
             self.status = format!("Disconnected from {}", name);
         }
+        true
     }
 
     fn open_sample(&mut self, ctx: &egui::Context) {
@@ -352,6 +406,9 @@ impl App {
     fn request_commit(&mut self, tab_id: u64) {
         let Some(ws) = self.ws_mut() else { return };
         if let Some(tab) = ws.tabs.iter_mut().find(|t| t.id == tab_id) {
+            if tab.loading {
+                return;
+            }
             if let Some(page) = &tab.page {
                 grid::finish_edit(&mut tab.grid, &mut tab.edits, page);
             }
@@ -379,7 +436,7 @@ impl App {
 
     fn request_run(&mut self, tab_id: u64, all: bool) {
         let Some(ws) = self.ws_mut() else { return };
-        if ws.tab(tab_id).map(|t| t.running).unwrap_or(true) {
+        if ws.tab(tab_id).map(|t| t.script.is_some()).unwrap_or(true) {
             return;
         }
         let statements = ws.statements_to_run(tab_id, all);
@@ -396,29 +453,20 @@ impl App {
                 action: ConfirmAction::Script,
             }));
         } else {
-            ws.run_script(tab_id, statements);
-        }
-    }
-
-    fn export(&mut self, rs: ResultSet, name: String) {
-        let Some(path) = rfd::FileDialog::new()
-            .set_title("Export CSV")
-            .set_file_name(format!("{}.csv", name))
-            .add_filter("CSV", &["csv"])
-            .save_file()
-        else {
-            return;
-        };
-        match std::fs::write(&path, grid::to_csv(&rs)) {
-            Ok(_) => self.status = format!("Exported {} rows to {}", rs.rows.len(), path.display()),
-            Err(e) => self.dialog = Some(Dialog::Message("Export failed".into(), e.to_string())),
+            let conn = ws.cfg.id;
+            self.submit_query(conn, tab_id, statements);
         }
     }
 
     fn close_tab(&mut self, i: usize) {
         let Some(ws) = self.ws_mut() else { return };
         let Some(tab) = ws.tabs.get(i) else { return };
-        if !tab.edits.is_empty() {
+        if tab.write_in_flight() {
+            self.dialog = Some(Dialog::Message(
+                tab.title.clone(),
+                "Wait for the current operation to finish before closing.".into(),
+            ));
+        } else if tab.has_edits() || tab.sql_dirty() {
             let (conn, tab) = (ws.cfg.id, tab.id);
             self.dialog = Some(Dialog::DiscardTab { conn, tab });
         } else {
@@ -429,10 +477,21 @@ impl App {
     fn run_cmds(&mut self, ctx: &egui::Context, cmds: Vec<Cmd>) {
         for cmd in cmds {
             match cmd {
+                Cmd::History => self.dialog = Some(Dialog::History(Default::default())),
+                Cmd::Inspect(r) => {
+                    if let Some(row) = self.ws().and_then(|ws| inspector::Row::capture(ws.active_tab()?, ws.driver(), r)) {
+                        self.dialog = Some(Dialog::Inspect(row));
+                    }
+                }
                 Cmd::Status(s) => self.status = s,
                 Cmd::Commit(t) => self.request_commit(t),
                 Cmd::Run(t, all) => self.request_run(t, all),
-                Cmd::Export(rs, name) => self.export(rs, name),
+                Cmd::Export(rs, name) => self.export_result(rs, name),
+                Cmd::ExportAll(id) => self.export_all(id),
+                Cmd::OpenSql => self.open_sql(),
+                Cmd::SaveSql { conn, tab, save_as } => {
+                    self.save_sql(conn, tab, save_as);
+                }
                 Cmd::NewQuery(sql) => {
                     if let Some(ws) = self.ws_mut() {
                         ws.new_query(&sql);
@@ -457,7 +516,9 @@ impl App {
                 Cmd::OpenSample => self.open_sample(ctx),
                 Cmd::OpenFile => self.open_file(ctx),
                 Cmd::Connect(id) => self.connect(ctx, id),
-                Cmd::Disconnect(id) => self.disconnect(id),
+                Cmd::Disconnect(id) => {
+                    self.disconnect(id);
+                }
                 Cmd::DeleteConnection(id) => self.dialog = Some(Dialog::DeleteConnection(id)),
                 Cmd::DuplicateConnection(id) => {
                     if let Some(c) = self.saved.connections.iter().find(|c| c.id == id).cloned() {
@@ -492,13 +553,23 @@ impl App {
         if pressed(Modifiers::COMMAND, Key::N) {
             cmds.push(Cmd::NewConnection);
         }
-        if pressed(Modifiers::COMMAND, Key::O) {
+        if self.ws().is_some() && pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::O) {
+            cmds.push(Cmd::OpenSql);
+        } else if pressed(Modifiers::COMMAND, Key::O) {
             cmds.push(Cmd::OpenFile);
         }
         if pressed(Modifiers::COMMAND, Key::B) {
             cmds.push(Cmd::ToggleSidebar);
         }
         if self.ws().is_some() {
+            if let Some(tab) = self.ws().and_then(|w| w.active_tab()).filter(|t| t.is_query()) {
+                if self.finder.is_none() && !ctx.memory(|m| m.any_popup_open()) {
+                    let all = pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::Enter);
+                    if all || pressed(Modifiers::COMMAND, Key::Enter) {
+                        cmds.push(Cmd::Run(tab.id, all));
+                    }
+                }
+            }
             if pressed(Modifiers::COMMAND, Key::T) {
                 cmds.push(Cmd::NewQuery(String::new()));
             }
@@ -509,9 +580,12 @@ impl App {
                     }
                 }
             }
-            if pressed(Modifiers::COMMAND, Key::S) {
-                if let Some(t) = self.ws().and_then(|w| w.active_tab()) {
-                    if !t.is_query() {
+            let save_as = pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::S);
+            if save_as || pressed(Modifiers::COMMAND, Key::S) {
+                if let Some((conn, t)) = self.ws().and_then(|w| w.active_tab().map(|t| (w.cfg.id, t))) {
+                    if t.is_query() {
+                        cmds.push(Cmd::SaveSql { conn, tab: t.id, save_as });
+                    } else if !save_as {
                         cmds.push(Cmd::Commit(t.id));
                     }
                 }
@@ -620,6 +694,8 @@ impl App {
                             let section = Section::named(s.split_once(':').map(|(_, n)| n).unwrap_or(""));
                             self.dialog = Some(Dialog::Settings(SettingsUi::at(section)));
                         }
+                        Some("history") => self.run_cmds(ctx, vec![Cmd::History]),
+                        Some("inspect") => self.run_cmds(ctx, vec![Cmd::Inspect(0)]),
                         Some("finder") => {
                             self.finder = Some(Finder { query: "ord".into(), sel: 0, focus: true });
                         }
@@ -690,6 +766,12 @@ impl eframe::App for App {
             self.style_key = Some(key);
         }
 
+        if let Some(job) = &self.export_job {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                job.cancel();
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+        }
         // Nothing but the lock screen until the master password is entered.
         if self.saved.locked() {
             ctx.layer_painter(egui::LayerId::background()).rect_filled(ctx.screen_rect(), window_rounding(ctx), pal.window);
@@ -709,6 +791,11 @@ impl eframe::App for App {
             self.open_path(ctx, &path);
         }
         self.auto_lock(ctx);
+        if self.saved.locked() {
+            ctx.request_repaint();
+            return;
+        }
+        self.offer_drafts();
 
         for ws in &mut self.workspaces {
             if let Some(st) = ws.poll() {
@@ -731,10 +818,23 @@ impl eframe::App for App {
         self.sidebar(ctx, &pal, &mut cmds);
         self.central(ctx, &pal, &mut cmds);
         self.run_cmds(ctx, cmds);
+        self.export_progress(ctx);
         self.dialogs(ctx, &pal);
         self.finder_ui(ctx, &pal);
+        if self.shot.is_none() {
+            let busy = self.export_job.is_some()
+                || self.workspaces.iter().any(|w| w.tabs.iter().any(|t| t.has_edits() || t.write_in_flight() || t.sql_dirty()));
+            self.updates.show(ctx, &pal, self.saved.settings.auto_update, busy);
+        }
+        if self.shot.is_none()
+            && ctx.input(|i| i.viewport().close_requested())
+            && (0..self.workspaces.len()).any(|i| !self.can_close_workspace(i))
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.request_repaint();
+        }
         if std::mem::take(&mut self.lock_requested) {
-            self.lock_now();
+            self.lock_now(ctx);
         }
         resize_edges(ctx);
     }
@@ -749,6 +849,76 @@ impl eframe::App for App {
             let _ = store::save(&self.saved);
         }
     }
+}
+
+#[test]
+fn query_shortcuts_respect_modals() {
+    let ctx = egui::Context::default();
+    let mut app = App::default();
+    let mut cfg = ConnConfig::new(1, Driver::Sqlite);
+    cfg.path = ":memory:".into();
+    app.workspaces.push(Workspace::open(cfg, &ctx, 300));
+    app.current = Some(0);
+    app.workspaces[0].new_query("SELECT 1");
+    let run = |app: &mut App| {
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        });
+        ctx.begin_pass(input);
+        let cmds = app.shortcuts(&ctx);
+        let _ = ctx.end_pass();
+        cmds.iter().any(|c| matches!(c, Cmd::Run(_, false)))
+    };
+    assert!(run(&mut app));
+    app.dialog = Some(Dialog::Message("Test".into(), String::new()));
+    assert!(!run(&mut app));
+    app.dialog = None;
+    app.finder = Some(Finder { query: String::new(), sel: 0, focus: true });
+    assert!(!run(&mut app));
+}
+
+#[test]
+fn closing_checks_background_edits_and_in_flight_writes() {
+    let mut app = App::default();
+    let mut cfg = ConnConfig::new(1, Driver::Sqlite);
+    cfg.path = ":memory:".into();
+    let mut ws = Workspace::open(cfg, &egui::Context::default(), 300);
+    ws.open_table(&TableRef { schema: "main".into(), name: "t".into(), kind: RelKind::Table }, View::Data);
+    ws.tabs[0].loading = false;
+    ws.tabs[0].grid.editing = Some(Default::default());
+    ws.new_query("");
+    app.workspaces.push(ws);
+
+    // Exit and disconnect must find a live editor outside the visible tab.
+    assert!(!app.can_close_workspace(0));
+    assert_eq!(app.current, Some(0));
+    assert_eq!(app.workspaces[0].active, 0);
+    app.close_tab(0);
+    assert!(matches!(app.dialog, Some(Dialog::DiscardTab { .. })));
+    assert!(app.workspaces[0].tabs[0].grid.editing.is_some());
+
+    let tab = &mut app.workspaces[0].tabs[0];
+    tab.grid.editing = None;
+    tab.edits.deleted.insert(0);
+    tab.loading = true;
+    app.close_tab(0);
+    assert!(matches!(app.dialog, Some(Dialog::Message(..))));
+    assert!(!app.disconnect(1));
+    assert_eq!(app.workspaces[0].tabs.len(), 2);
+
+    app.workspaces[0].tabs[0].edits.clear();
+    app.workspaces[0].tabs[1].script = Some(driver::ScriptControl::default());
+    app.close_tab(1);
+    assert!(!app.disconnect(1));
+    assert_eq!(app.workspaces[0].tabs.len(), 2);
+    app.workspaces[0].tabs[1].script = None;
+    assert!(app.disconnect(1), "A plain page read must not block closing");
+    assert!(app.workspaces.is_empty());
 }
 
 // --- chrome -----------------------------------------------------------------------------

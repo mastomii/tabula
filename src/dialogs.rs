@@ -74,7 +74,7 @@ impl ConnDraft {
         ConnDraft {
             editing: Some(cfg.id),
             port: if cfg.port == 0 { String::new() } else { cfg.port.to_string() },
-            cfg: cfg.clone(),
+            cfg: ConnConfig { history: None, ..cfg.clone() },
             test: None,
             test_result: None,
             error: None,
@@ -99,6 +99,10 @@ impl ConnDraft {
         }
         match cfg.apply_url(&self.url) {
             Ok(()) => {
+                if let Some(feature) = engines::unavailable(cfg.driver) {
+                    self.url_result = Some(Err(engines::not_built(cfg.driver, feature)));
+                    return;
+                }
                 self.port = if cfg.port == 0 { String::new() } else { cfg.port.to_string() };
                 self.url_name = Some(cfg.name.clone());
                 self.ssh_port = ssh_port_text(&cfg);
@@ -173,6 +177,25 @@ impl ConnDraft {
     }
 }
 
+#[test]
+fn unavailable_engine_urls_keep_the_draft_intact() {
+    let mut draft = ConnDraft::new(1);
+    draft.url = "redis://localhost:6379".into();
+    draft.import_url();
+    if cfg!(feature = "redis") {
+        assert_eq!(draft.cfg.driver, Driver::Redis);
+        assert!(!draft.picking);
+    } else {
+        assert!(draft.picking);
+        assert_eq!(draft.cfg.driver, Driver::Postgres);
+        assert!(matches!(draft.url_result, Some(Err(_))));
+    }
+    draft.url = "postgres://localhost/db".into();
+    draft.import_url();
+    assert!(!draft.picking);
+    assert_eq!(draft.url_result, Some(Ok(())));
+}
+
 pub(crate) const FORM_W: f32 = 360.0;
 
 /// Step one of a new connection: pick an engine (or paste a URL). Returns false on Cancel.
@@ -185,8 +208,15 @@ pub(crate) fn driver_picker(ui: &mut egui::Ui, pal: &Palette, d: &mut ConnDraft)
     ui.add_space(16.0);
     url_import(ui, pal, d, false);
     ui.add_space(8.0);
-    const TILE: egui::Vec2 = egui::vec2(98.0, 72.0);
     const GAP: f32 = 8.0;
+    let size = (egui::TextStyle::Button.resolve(ui.style()).size - 1.0).max(12.0);
+    let font = egui::FontId::proportional(size);
+    let min_width = Driver::ALL
+        .iter()
+        .map(|d| ui.painter().layout_no_wrap(d.label().into(), font.clone(), pal.text).size().x + 12.0)
+        .fold(98.0, f32::max);
+    let columns = (((ui.available_width() + GAP) / (min_width + GAP)).floor() as usize).clamp(1, 6);
+    let tile_size = egui::vec2((ui.available_width() + GAP) / columns as f32 - GAP, 72.0 + (size - 12.0) * 2.5);
     let mut chosen = None;
     let shown = motion::since_shown(ui.ctx(), egui::Id::new("driver-picker"));
     egui::ScrollArea::vertical().max_height(ui.ctx().screen_rect().height() - 250.0).auto_shrink([false, true]).show(
@@ -197,16 +227,24 @@ pub(crate) fn driver_picker(ui: &mut egui::Ui, pal: &Palette, d: &mut ConnDraft)
                 ui.label(RichText::new(cat.label()).size(12.0).color(pal.faint));
                 ui.add_space(8.0);
                 let drivers: Vec<Driver> = Driver::ALL.into_iter().filter(|x| x.category() == cat).collect();
-                for row in drivers.chunks(6) {
+                for row in drivers.chunks(columns) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = GAP;
                         for &drv in row {
-                            let (slot, r) = ui.allocate_exact_size(TILE, egui::Sense::click());
+                            let missing = engines::unavailable(drv);
+                            let sense = if missing.is_some() { egui::Sense::hover() } else { egui::Sense::click() };
+                            let (slot, r) = ui.allocate_exact_size(tile_size, sense);
+                            r.widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::WidgetType::Button, missing.is_none(), drv.label())
+                            });
+                            if r.gained_focus() {
+                                r.scroll_to_me(None);
+                            }
                             let current = drv == d.cfg.driver;
                             // Tiles rise in one after another, then lift a little under the pointer.
                             let order = Driver::ALL.iter().position(|x| *x == drv).unwrap_or(0);
                             let enter = motion::stagger(shown, order);
-                            let hot = motion::hover(ui, &r);
+                            let hot = if missing.is_some() { 0.0 } else { motion::hover(ui, &r) };
                             let rect = slot.translate(egui::vec2(0.0, (1.0 - enter) * 10.0 - hot * 2.0));
                             let base = if current { pal.accent } else { pal.border };
                             let fill = motion::mix(pal.control, pal.hover, hot);
@@ -225,21 +263,43 @@ pub(crate) fn driver_picker(ui: &mut egui::Ui, pal: &Palette, d: &mut ConnDraft)
                                     .as_shape(rect, 10.0),
                                 );
                             }
-                            tile.painter().rect(rect, 10.0, fill, Stroke::new(1.0_f32, stroke));
+                            let edge =
+                                if r.has_focus() { Stroke::new(2.0_f32, pal.accent) } else { Stroke::new(1.0_f32, stroke) };
+                            tile.painter().rect(rect, 10.0, fill, edge);
+                            if let Some(feature) = missing {
+                                tile.painter().text(
+                                    rect.center_bottom() - egui::vec2(0.0, 3.0),
+                                    egui::Align2::CENTER_BOTTOM,
+                                    "Unavailable",
+                                    egui::FontId::proportional(size - 1.0),
+                                    pal.dim,
+                                );
+                                r.on_hover_text(engines::not_built(drv, feature));
+                                tile.multiply_opacity(0.6);
+                                icons::paint(&tile, pal, drv, egui::Rect::from_center_size(
+                                    rect.center_top() + egui::vec2(0.0, 18.0), egui::vec2(24.0, 24.0),
+                                ));
+                                tile.painter().text(
+                                    rect.center_top() + egui::vec2(0.0, 34.0),
+                                    egui::Align2::CENTER_TOP,
+                                    drv.label(),
+                                    font.clone(),
+                                    pal.text,
+                                );
+                                continue;
+                            }
                             let icon = egui::Rect::from_center_size(
                                 egui::pos2(rect.center().x, rect.top() + 22.0),
                                 egui::vec2(30.0, 30.0),
                             );
                             icons::paint(&tile, pal, drv, icon);
-                            let mut job = egui::text::LayoutJob::simple(
-                                drv.label().to_string(),
-                                egui::FontId::proportional(12.0),
+                            tile.painter().text(
+                                rect.center_top() + egui::vec2(0.0, 41.0),
+                                egui::Align2::CENTER_TOP,
+                                drv.label(),
+                                font.clone(),
                                 pal.text,
-                                TILE.x - 12.0,
                             );
-                            job.halign = Align::Center;
-                            let galley = tile.fonts(|f| f.layout_job(job));
-                            tile.painter().galley(egui::pos2(rect.center().x, rect.top() + 41.0), galley, pal.text);
                             if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                                 chosen = Some(drv);
                             }
@@ -408,7 +468,7 @@ pub(crate) fn url_import(ui: &mut egui::Ui, pal: &Palette, d: &mut ConnDraft, ex
     ui.horizontal(|ui| {
         let r = ui.add(
             field(&mut d.url)
-                .hint_text("Paste a URL, e.g. postgres://user:password@host:5432/database")
+                .hint_text("postgres://user@host/db")
                 .desired_width(ui.available_width() - 84.0),
         );
         if std::mem::take(&mut d.focus_url) {
@@ -436,6 +496,85 @@ pub(crate) fn url_import(ui: &mut egui::Ui, pal: &Palette, d: &mut ConnDraft, ex
     ui.label(RichText::new(text).size(12.0).color(color));
 }
 
+fn same_target(previous: &ConnConfig, cfg: &ConnConfig) -> bool {
+    let target = ConnConfig {
+        name: cfg.name.clone(),
+        tag: cfg.tag.clone(),
+        safe_mode: cfg.safe_mode,
+        history: None,
+        ..previous.clone()
+    };
+    target == *cfg
+}
+
+/// Never carry a page, its keys or pending SQL across database sessions.
+fn update_connection(ws: &mut Workspace, cfg: &ConnConfig, ctx: &egui::Context) -> Result<(), String> {
+    if same_target(&ws.cfg, cfg) {
+        ws.cfg = cfg.clone();
+        return Ok(());
+    }
+    for tab in &ws.tabs {
+        if tab.script.is_some() || tab.loading {
+            return Err(format!("Wait for {} to finish before changing the connection.", tab.title));
+        }
+        if tab.has_edits() {
+            return Err(format!("Commit or discard the changes in {} first.", tab.title));
+        }
+        if tab.sql_dirty() {
+            return Err(format!("Save or discard the query in {} before changing the connection.", tab.title));
+        }
+    }
+    *ws = Workspace::open(cfg.clone(), ctx, ws.page_size);
+    Ok(())
+}
+
+#[test]
+fn changing_database_requires_clean_tabs_and_starts_a_fresh_workspace() {
+    let ctx = egui::Context::default();
+    let mut cfg = ConnConfig::new(1, Driver::Sqlite);
+    cfg.path = ":memory:".into();
+    let mut ws = Workspace::open(cfg.clone(), &ctx, 300);
+    ws.new_query("SELECT 1");
+    cfg.name = "Renamed".into();
+    update_connection(&mut ws, &cfg, &ctx).unwrap();
+    assert_eq!(ws.tabs[0].sql, "SELECT 1");
+
+    cfg.path = "file:second?mode=memory".into();
+    assert!(update_connection(&mut ws, &cfg, &ctx).is_err());
+    ws.tabs[0].sql.clear();
+    ws.tabs[0].edits.deleted.insert(0);
+    assert!(update_connection(&mut ws, &cfg, &ctx).is_err());
+    assert_eq!(ws.cfg.path, ":memory:");
+    assert!(ws.tabs[0].edits.deleted.contains(&0));
+    ws.tabs[0].edits.clear();
+    update_connection(&mut ws, &cfg, &ctx).unwrap();
+    assert_eq!(ws.cfg, cfg);
+    assert!(ws.tabs.is_empty());
+}
+
+#[test]
+fn finder_ranks_before_limiting_and_limits_tabs_to_the_current_workspace() {
+    let mut app = App::default();
+    assert!(app.finder_items("new SQL query").is_empty());
+    let mut cfg = ConnConfig::new(1, Driver::Sqlite);
+    cfg.path = ":memory:".into();
+    let mut ws = Workspace::open(cfg, &egui::Context::default(), 300);
+    ws.new_query("");
+    ws.tabs[0].title = "Totals".into();
+    for i in 0..100 {
+        ws.tables.push(TableRef { schema: "main".into(), name: format!("orders_{i}"), kind: RelKind::Table });
+    }
+    ws.tables.push(TableRef { schema: "main".into(), name: "orders".into(), kind: RelKind::Table });
+    app.workspaces.push(ws);
+    assert!(app.finder_items("totals").is_empty());
+    app.current = Some(0);
+    assert!(matches!(app.finder_items("totals")[0].0, FinderItem::Tab(0)));
+    assert_eq!(app.finder_items(" ORDERS ")[0].1, "orders");
+    let all = app.finder_items("");
+    assert_eq!(all.len(), 60);
+    assert!(all.iter().any(|(item, _, _)| matches!(item, FinderItem::Action("New SQL query"))));
+}
+
 impl App {
     pub(crate) fn dialogs(&mut self, ctx: &egui::Context, pal: &Palette) {
         let Some(mut dialog) = self.dialog.take() else { return };
@@ -444,6 +583,9 @@ impl App {
             keep = false;
         }
         match &mut dialog {
+            Dialog::History(state) => keep &= self.history_dialog(ctx, pal, state),
+            Dialog::Inspect(row) => keep &= row.show(ctx, pal),
+            Dialog::Recovered(drafts) => keep = self.review_drafts(ctx, pal, drafts),
             Dialog::Connection(d) => keep &= self.connection_dialog(ctx, pal, d),
             // Escape never closes a recovery key that has not been confirmed as saved.
             Dialog::Settings(st) => keep = (keep || st.revealing()) && self.settings_dialog(ctx, pal, st),
@@ -487,7 +629,7 @@ impl App {
                         let statements = std::mem::take(&mut c.statements);
                         match c.action {
                             ConfirmAction::Apply => ws.apply(c.tab, statements),
-                            ConfirmAction::Script => ws.run_script(c.tab, statements),
+                            ConfirmAction::Script => self.submit_query(c.conn, c.tab, statements),
                         }
                     }
                 }
@@ -526,7 +668,9 @@ impl App {
                 });
                 if delete {
                     keep = false;
-                    self.disconnect(id);
+                    if !self.disconnect(id) {
+                        return;
+                    }
                     self.saved.connections.retain(|c| c.id != id);
                     self.persist();
                     self.status = format!("Deleted {}", name);
@@ -541,13 +685,22 @@ impl App {
             }
             Dialog::DiscardTab { conn, tab } => {
                 let (conn, tab) = (*conn, *tab);
+                let query = self.ws_index(conn).and_then(|i| self.workspaces[i].tab(tab)).filter(|t| t.is_query());
+                let mut save = false;
                 let mut close = false;
                 modal(ctx, pal, "discard", 420.0, |ui| {
-                    ui.label(RichText::new("Discard pending changes?").size(16.0).strong().color(pal.text));
-                    ui.add_space(6.0);
-                    ui.label(RichText::new("This tab has edits that were not committed.").color(pal.dim));
+                    if let Some(query) = query {
+                        ui.label(RichText::new(format!("Save changes to {}?", query.title)).size(16.0).strong().color(pal.text));
+                    } else {
+                        ui.label(RichText::new("Discard pending changes?").size(16.0).strong().color(pal.text));
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("This tab has edits that were not committed.").color(pal.dim));
+                    }
                     ui.add_space(14.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if query.is_some() {
+                            save = accent_button(ui, pal, "Save").clicked();
+                        }
                         if ui
                             .add(
                                 egui::Button::new(RichText::new("Discard").color(Color32::WHITE))
@@ -563,7 +716,7 @@ impl App {
                         }
                     });
                 });
-                if close {
+                if close || (save && self.save_sql(conn, tab, false)) {
                     keep = false;
                     if let Some(i) = self.ws_index(conn) {
                         let ws = &mut self.workspaces[i];
@@ -728,6 +881,11 @@ impl App {
                 };
                 ui.add(egui::Label::new(RichText::new(text).small().color(color)).wrap());
             }
+            if let Some(previous) = self.saved.connections.iter().find(|c| Some(c.id) == d.editing && c.history.is_some()) {
+                if d.finish().is_ok_and(|cfg| !same_target(previous, &cfg)) {
+                    ui.colored_label(pal.amber, "Saving these changes clears query history and pins and turns recording off.");
+                }
+            }
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 let testing = d.test.is_some();
@@ -768,18 +926,19 @@ impl App {
         });
         if let Some(connect) = save {
             match d.finish() {
-                Ok(cfg) => {
+                Ok(mut cfg) => {
                     let id = cfg.id;
-                    if let Some(existing) = self.saved.connections.iter_mut().find(|c| c.id == id) {
-                        let changed = *existing != cfg;
-                        *existing = cfg.clone();
-                        if changed {
-                            // Reopen with the new settings.
-                            if let Some(i) = self.ws_index(id) {
-                                self.workspaces[i].cfg = cfg;
-                                self.workspaces[i].reconnect(ctx);
-                            }
+                    if let Some(i) = self.ws_index(id) {
+                        if let Err(e) = update_connection(&mut self.workspaces[i], &cfg, ctx) {
+                            d.error = Some(e);
+                            return true;
                         }
+                    }
+                    if let Some(existing) = self.saved.connections.iter_mut().find(|c| c.id == id) {
+                        if same_target(existing, &cfg) {
+                            cfg.history = existing.history.take();
+                        }
+                        *existing = cfg;
                     } else {
                         self.saved.connections.push(cfg);
                     }
@@ -795,37 +954,76 @@ impl App {
         keep
     }
 
-    pub(crate) fn finder_ui(&mut self, ctx: &egui::Context, pal: &Palette) {
-        let Some(mut f) = self.finder.take() else { return };
-        let mut items: Vec<(FinderItem, String, String)> = Vec::new();
-        let q = f.query.trim().to_lowercase();
-        let matches = |s: &str| q.is_empty() || s.to_lowercase().contains(&q);
+    fn finder_items(&self, query: &str) -> Vec<(FinderItem, String, String)> {
+        const LIMIT: usize = 60;
+        let q = query.trim().to_lowercase();
+        let rank = |s: &str| {
+            if q.is_empty() {
+                return Some(0);
+            }
+            let name = s.to_lowercase();
+            name.find(&q).map(|pos| match pos {
+                0 if name == q => 0,
+                0 => 1,
+                _ => 2,
+            })
+        };
+        // Reserve matching actions even if hundreds of table names match.
+        let mut groups = [Vec::new(), Vec::new(), Vec::new()];
+        for a in ["New connection", "Open SQLite file", "New SQL query", "Query history", "Settings"] {
+            if matches!(a, "New SQL query" | "Query history") && self.ws().is_none() {
+                continue;
+            }
+            if let Some(score) = rank(a) {
+                groups[score].push((FinderItem::Action(a), a.to_string(), "action".into()));
+            }
+        }
+        let mut room = LIMIT - groups.iter().map(Vec::len).sum::<usize>();
+        // Bound allocations per rank, but keep looking for exact matches after the first page.
+        let mut add = |name: &str, details: &dyn Fn() -> (FinderItem, String)| {
+            if let Some(i) = rank(name).filter(|&i| groups[i].len() < LIMIT) {
+                let (item, sub) = details();
+                groups[i].push((item, name.to_string(), sub));
+            }
+        };
         if let Some(ws) = self.ws() {
-            for t in &ws.tables {
-                if matches(&t.name) {
-                    let kind = if t.kind == RelKind::View { "view" } else { "table" };
-                    items.push((FinderItem::Table(t.clone()), t.name.clone(), format!("{} · {}", kind, t.schema)));
-                }
+            for (index, tab) in ws.tabs.iter().enumerate() {
+                add(&tab.title, &|| {
+                    let sub = tab.table().map_or_else(|| "open tab".into(), |(s, _, _)| format!("open tab · {}", s));
+                    (FinderItem::Tab(index), sub)
+                });
             }
         }
         for c in &self.saved.connections {
-            if matches(&c.name) {
-                items.push((
-                    FinderItem::Connection(c.id),
-                    c.name.clone(),
-                    format!("connection · {}", c.driver.short()),
-                ));
+            add(&c.name, &|| (FinderItem::Connection(c.id), format!("connection · {}", c.driver.short())));
+        }
+        if let Some(ws) = self.ws() {
+            for t in &ws.tables {
+                add(&t.name, &|| {
+                    let kind = if t.kind == RelKind::View { "view" } else { "table" };
+                    (FinderItem::Table(t.clone()), format!("{} · {}", kind, t.schema))
+                });
             }
         }
-        for a in ["New connection", "Open SQLite file", "New SQL query", "Settings"] {
-            if matches(a) {
-                items.push((FinderItem::Action(a), a.to_string(), "action".into()));
-            }
-        }
-        items.truncate(60);
-        if f.sel >= items.len() {
-            f.sel = items.len().saturating_sub(1);
-        }
+        groups
+            .into_iter()
+            .flatten()
+            .filter(|(item, _, _)| {
+                if matches!(item, FinderItem::Action(_)) {
+                    return true;
+                }
+                if room == 0 {
+                    return false;
+                }
+                room -= 1;
+                true
+            })
+            .collect()
+    }
+
+    pub(crate) fn finder_ui(&mut self, ctx: &egui::Context, pal: &Palette) {
+        let Some(mut f) = self.finder.take() else { return };
+        let mut items = Vec::new();
         let (down, up, enter, esc) = ctx.input_mut(|i| {
             (
                 i.consume_key(Modifiers::NONE, Key::ArrowDown),
@@ -834,13 +1032,7 @@ impl App {
                 i.consume_key(Modifiers::NONE, Key::Escape),
             )
         });
-        if down && f.sel + 1 < items.len() {
-            f.sel += 1;
-        }
-        if up && f.sel > 0 {
-            f.sel -= 1;
-        }
-        let mut chosen: Option<usize> = if enter && !items.is_empty() { Some(f.sel) } else { None };
+        let mut chosen = None;
         let mut close = esc;
 
         egui::Area::new(egui::Id::new("finder-backdrop")).order(egui::Order::Middle).fixed_pos(egui::Pos2::ZERO).show(
@@ -877,7 +1069,7 @@ impl App {
                         ui.set_width(560.0);
                         let r = ui.add(
                             field(&mut f.query)
-                                .hint_text("Jump to a table, connection or action…")
+                                .hint_text("Find a tab, table, connection or action…")
                                 .desired_width(f32::INFINITY)
                                 .font(egui::FontId::proportional(15.0))
                                 .margin(egui::vec2(10.0, 8.0)),
@@ -889,10 +1081,28 @@ impl App {
                         if r.changed() {
                             f.sel = 0;
                         }
+                        items = self.finder_items(&f.query);
+                        f.sel = f.sel.min(items.len().saturating_sub(1));
+                        if down && f.sel + 1 < items.len() {
+                            f.sel += 1;
+                        }
+                        if up && f.sel > 0 {
+                            f.sel -= 1;
+                        }
+                        if enter && !items.is_empty() {
+                            chosen = Some(f.sel);
+                        }
                         ui.add_space(6.0);
                         egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                             if items.is_empty() {
-                                ui.label(RichText::new("No matches").color(pal.faint));
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("No matches").color(pal.dim));
+                                    if soft_button(ui, pal, "Clear search").clicked() {
+                                        f.query.clear();
+                                        f.sel = 0;
+                                        f.focus = true;
+                                    }
+                                });
                             }
                             for (i, (_, name, sub)) in items.iter().enumerate() {
                                 let (rect, resp) = ui
@@ -905,7 +1115,7 @@ impl App {
                                         if i == f.sel { pal.selection } else { pal.hover },
                                     );
                                 }
-                                if i == f.sel && (down || up) {
+                                if i == f.sel && (down || up || r.changed()) {
                                     ui.scroll_to_rect(rect, None);
                                 }
                                 ui.painter().text(
@@ -934,6 +1144,11 @@ impl App {
             close = true;
             if let Some((item, _, _)) = items.into_iter().nth(i) {
                 match item {
+                    FinderItem::Tab(index) => {
+                        if let Some(ws) = self.ws_mut() {
+                            ws.active = index;
+                        }
+                    }
                     FinderItem::Table(t) => {
                         if let Some(ws) = self.ws_mut() {
                             ws.open_table(&t, View::Data);
@@ -945,6 +1160,7 @@ impl App {
                             self.dialog = Some(Dialog::Connection(ConnDraft::new(self.saved.next_id())))
                         }
                         "Open SQLite file" => self.open_file(ctx),
+                        "Query history" => self.dialog = Some(Dialog::History(Default::default())),
                         "New SQL query" => {
                             if let Some(ws) = self.ws_mut() {
                                 ws.new_query("");

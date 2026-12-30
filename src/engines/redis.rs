@@ -454,13 +454,13 @@ impl Engine for Redis {
         };
         Ok(TableInfo {
             columns,
-            indexes: Vec::new(),
             ddl: format!(
                 "-- Virtual table: {} in {} of {}.\n-- Use the command editor to modify keys.",
                 what,
                 schema,
                 self.version()
             ),
+            ..Default::default()
         })
     }
 
