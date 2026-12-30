@@ -993,47 +993,52 @@ pub(crate) fn query_view(
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        let mut labels: Vec<String> = tab
-                            .results
-                            .iter()
-                            .enumerate()
-                            .map(|(i, r)| format!("Result {} · {} rows", i + 1, r.rows.len()))
-                            .collect();
-                        let has_err = tab.messages.iter().any(|m| !m.0);
-                        labels.push("Messages".into());
-                        let items: Vec<(&str, &str)> = labels
-                            .iter()
-                            .enumerate()
-                            .map(|(i, l)| {
-                                (
-                                    if i < tab.results.len() {
-                                        "▦"
-                                    } else if has_err {
-                                        "⚠"
-                                    } else {
-                                        "☰"
-                                    },
-                                    l.as_str(),
-                                )
-                            })
-                            .collect();
-                        let msg_idx = tab.results.len();
-                        let cur = if tab.show_messages || tab.results.is_empty() { msg_idx } else { tab.shown };
-                        if let Some(i) = view_tabs(ui, pal, &items, cur) {
-                            if i == msg_idx {
+                        let key = egui::Id::new(("query-results", ws.cfg.id, id));
+                        let glyph = if tab.messages.iter().any(|m| !m.0) { "⚠" } else { "☰" };
+                        if tab.results.is_empty() {
+                            ui.data_mut(|d| d.remove::<(usize, u32)>(key));
+                            view_tabs(ui, pal, &[(glyph, "Messages")], 0);
+                            return;
+                        }
+                        // Reserve the right edge before sizing the scrollable strip of results.
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if hand(ui.selectable_label(tab.show_messages, format!("{glyph} Messages"))).clicked() {
                                 tab.show_messages = true;
-                            } else {
-                                tab.shown = i;
-                                tab.show_messages = false;
-                                tab.result_sort = None;
-                                tab.result_grid = grid::GridState::default();
                             }
-                        }
-                        if let Some(rs) = tab.results.get(tab.shown) {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(RichText::new(format!("{:.1} ms", rs.elapsed_ms)).small().color(pal.faint));
+                            if ui.available_width() > 300.0 {
+                                if let Some(rs) = tab.results.get(tab.shown) {
+                                    ui.label(RichText::new(format!("{:.1} ms", rs.elapsed_ms)).small().color(pal.dim));
+                                }
+                            }
+                            // Reveal on selection or resize only, leaving manual scrolling alone.
+                            let state = (tab.shown, ui.available_width().round() as u32);
+                            let reveal = ui.data_mut(|d| {
+                                let changed = d.get_temp(key) != Some(state);
+                                d.insert_temp(key, state);
+                                changed
                             });
-                        }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                egui::ScrollArea::horizontal().id_salt(key).auto_shrink([false, true]).show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    for (i, rs) in tab.results.iter().enumerate() {
+                                        let n = rs.rows.len();
+                                        let unit = if n == 1 { "row" } else { "rows" };
+                                        let label = format!("▦ Result {} · {n} {unit}", i + 1);
+                                        let active = !tab.show_messages && tab.shown == i;
+                                        let response = hand(ui.selectable_label(active, label));
+                                        if response.clicked() && !active {
+                                            tab.shown = i;
+                                            tab.show_messages = false;
+                                            tab.result_sort = None;
+                                            tab.result_grid = grid::GridState::default();
+                                        }
+                                        if (active && reveal) || response.clicked() || response.gained_focus() {
+                                            response.scroll_to_me(None);
+                                        }
+                                    }
+                                });
+                            });
+                        });
                     });
                 });
             let r = bar.response.rect;
