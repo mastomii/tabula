@@ -90,7 +90,7 @@ pub struct Tab {
     pub total: Option<u64>,
     pub offset: usize,
     pub page_size: usize,
-    pub sort: Option<(String, bool)>,
+    pub sort: Vec<(String, bool)>,
     pub filters: Vec<Filter>,
     pub filter_any: bool,
     /// Paging and export use the last applied clause, independent of edits to the filter bar.
@@ -125,7 +125,7 @@ impl Tab {
             total: None,
             offset: 0,
             page_size: 0,
-            sort: None,
+            sort: Vec::new(),
             filters: vec![Filter::default()],
             filter_any: false,
             applied_filter: None,
@@ -153,6 +153,20 @@ impl Tab {
 
     pub fn has_edits(&self) -> bool {
         self.grid.editing.is_some() || !self.edits.is_empty()
+    }
+
+    /// The leading sort is already part of PageQuery for native engines.
+    /// Both SQL browsing and export use the same tie breakers across page boundaries.
+    pub fn page_keys(&self) -> Vec<(String, bool)> {
+        let mut keys: Vec<_> = self.sort.iter().skip(1).cloned().collect();
+        if let Some(info) = &self.info {
+            for pk in info.pk_columns() {
+                if !self.sort.iter().any(|(name, _)| *name == pk) {
+                    keys.push((pk, true));
+                }
+            }
+        }
+        keys
     }
 
     /// A grid commit keeps its edits until the worker replies. An ordinary
@@ -368,7 +382,8 @@ impl Workspace {
         let Some(q) = page_query(tab, tab.page_size) else { return };
         tab.loading = true;
         tab.error = None;
-        self.submit(Job::Page(q), Target::Page(id));
+        let keys = tab.page_keys();
+        self.submit(Job::Page(q, keys), Target::Page(id));
     }
 
     /// Build and apply the WHERE clause from the filter bar.
@@ -395,14 +410,21 @@ impl Workspace {
         self.load_page(id);
     }
 
-    pub fn sort_by(&mut self, id: u64, col: usize) {
+    pub fn sort_by(&mut self, id: u64, col: usize, extend: bool) {
+        let extend = extend && self.driver().filterable();
         let Some(tab) = self.navigation_tab(id) else { return };
         let Some(name) = tab.page.as_ref().and_then(|p| p.columns.get(col)).cloned() else { return };
-        tab.sort = match &tab.sort {
-            Some((c, true)) if *c == name => Some((name, false)),
-            Some((c, false)) if *c == name => None,
-            _ => Some((name, true)),
-        };
+        if !extend {
+            tab.sort.truncate(1);
+            tab.sort.retain(|(c, _)| *c == name);
+        }
+        match tab.sort.iter().position(|(c, _)| *c == name) {
+            Some(i) if tab.sort[i].1 => tab.sort[i].1 = false,
+            Some(i) => {
+                tab.sort.remove(i);
+            }
+            None => tab.sort.push((name, true)),
+        }
         tab.offset = 0;
         self.load_page(id);
     }
@@ -527,9 +549,9 @@ impl Workspace {
                 (Target::Info(id), Outcome::Info(info)) => {
                     if let Some(tab) = self.tab_mut(id) {
                         // Default order: primary key, so pages are stable.
-                        if tab.sort.is_none() {
+                        if tab.sort.is_empty() {
                             if let Some(pk) = info.pk_columns().first() {
-                                tab.sort = Some((pk.clone(), true));
+                                tab.sort.push((pk.clone(), true));
                             }
                         }
                         tab.info = Some(info);
@@ -681,7 +703,7 @@ pub fn page_query(tab: &Tab, page_size: usize) -> Option<PageQuery> {
         schema: schema.to_string(),
         table: name.to_string(),
         filter: tab.applied_filter.clone(),
-        order: tab.sort.clone(),
+        order: tab.sort.first().cloned(),
         limit: page_size,
         offset: tab.offset,
     })
@@ -875,7 +897,7 @@ mod tests {
             "t".into(),
             TabKind::Table { schema: "main".into(), name: "users".into(), rel: RelKind::Table },
         );
-        t.sort = Some(("id".into(), false));
+        t.sort.push(("id".into(), false));
         t.offset = 300;
         let (sel, count) = Driver::Sqlite.page_sql(&page_query(&t, 300).unwrap());
         assert_eq!(sel, "SELECT * FROM \"users\" ORDER BY \"id\" DESC LIMIT 300 OFFSET 300");
@@ -987,6 +1009,44 @@ mod flow_tests {
     }
 
     #[test]
+    fn multi_sort_keeps_column_priority_and_breaks_ties_across_pages() {
+        let mut cfg = ConnConfig::new(1, Driver::Sqlite);
+        cfg.path = ":memory:".into();
+        let mut ws = Workspace::open(cfg, &egui::Context::default(), 1);
+        ws.new_query("CREATE TABLE t(k TEXT PRIMARY KEY, team TEXT, score INTEGER);
+                      INSERT INTO t VALUES ('c','a',1), ('b','a',2), ('a','a',2), ('d','b',3);");
+        let query = ws.active_tab().unwrap().id;
+        ws.run_script(query, ws.statements_to_run(query, true));
+        wait(&mut ws, |w| !w.busy());
+        let table = ws.tables.iter().find(|t| t.name == "t").unwrap().clone();
+        ws.open_table(&table, View::Data);
+        wait(&mut ws, |w| !w.busy());
+        let id = ws.active_tab().unwrap().id;
+        let click = |ws: &mut Workspace, col, shift| {
+            ws.sort_by(id, col, shift);
+            wait(ws, |w| !w.busy());
+        };
+        click(&mut ws, 1, false);
+        click(&mut ws, 2, true);
+        assert_eq!(ws.tab(id).unwrap().page.as_ref().unwrap().text(0, 0), "c");
+        click(&mut ws, 2, true);
+        let tab = ws.tab(id).unwrap();
+        assert_eq!(tab.page.as_ref().unwrap().text(0, 0), "a");
+        let sql = Driver::Sqlite.page_sql_with_keys(&page_query(tab, 1000).unwrap(), &tab.page_keys()).0;
+        assert!(sql.contains(r#"ORDER BY "team" ASC, "score" DESC, "k" ASC"#));
+        ws.go_page(id, 1);
+        wait(&mut ws, |w| !w.busy());
+        assert_eq!(ws.tab(id).unwrap().page.as_ref().unwrap().text(0, 0), "b");
+        click(&mut ws, 2, true);
+        assert_eq!(ws.tab(id).unwrap().sort, [("team".to_string(), true)]);
+        click(&mut ws, 0, true);
+        assert_eq!(ws.tab(id).unwrap().page_keys(), [("k".to_string(), true)]);
+        click(&mut ws, 2, false);
+        assert_eq!(ws.tab(id).unwrap().sort, [("score".to_string(), true)]);
+        assert_eq!(ws.tab(id).unwrap().offset, 0);
+    }
+
+    #[test]
     fn compound_filters_keep_the_applied_clause_for_page_and_export() {
         let mut cfg = ConnConfig::new(1, Driver::Sqlite);
         cfg.path = ":memory:".into();
@@ -1064,7 +1124,7 @@ mod flow_tests {
         ws.reload(id);
         ws.apply_filter(id);
         ws.clear_filter(id);
-        ws.sort_by(id, 0);
+        ws.sort_by(id, 0, true);
         ws.go_page(id, -1);
         ws.set_page_size(id, 100);
         assert!(!ws.busy());
@@ -1074,7 +1134,7 @@ mod flow_tests {
         assert_eq!(tab.filters[0].value, "1");
         assert_eq!(tab.filters.len(), 2);
         assert!(tab.applied_filter.is_none());
-        assert_eq!(tab.sort, Some(("id".into(), true)));
+        assert_eq!(tab.sort, [("id".to_string(), true)]);
         assert_eq!(tab.edits.changed[&(0, 0)], Cell::Text("22".into()));
 
         // Discard enables refresh. Even a late response must not erase new edits.
@@ -1140,7 +1200,7 @@ mod flow_tests {
             let tab = ws.tab(id).unwrap();
             assert_eq!(tab.page.as_ref().unwrap().rows.len(), 50);
             assert_eq!(tab.total, Some(248));
-            assert_eq!(tab.sort, Some(("id".into(), true)), "pages default to primary-key order");
+            assert_eq!(tab.sort, [("id".to_string(), true)], "pages default to primary-key order");
         }
 
         // Edit row 0's name, delete row 1, insert a row; commit in one transaction.

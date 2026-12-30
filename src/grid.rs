@@ -54,12 +54,13 @@ pub struct GridOpts<'a> {
     pub editable: bool,
     pub row_offset: usize,
     pub font: f32,
-    pub sort: Option<(usize, bool)>,
+    pub sort: &'a [(usize, bool)],
+    pub multi_sort: bool,
     pub meta: Option<&'a [ColumnInfo]>,
 }
 
 pub enum GridEvent {
-    Sort(usize),
+    Sort(usize, bool),
     Status(String),
 }
 
@@ -199,6 +200,25 @@ pub fn show(
                             ui.painter().rect_filled(cell, 0.0, pal.hover);
                         }
                         grid_lines(ui.painter(), cell);
+                        if let Some((rank, (_, asc))) = opts.sort.iter().enumerate().find(|(_, (i, _))| *i == c) {
+                            let arrow = if *asc { "▲" } else { "▼" };
+                            let marker = if opts.sort.len() > 1 {
+                                format!("{arrow}{}", rank + 1)
+                            } else {
+                                arrow.to_owned()
+                            };
+                            let rect = ui.painter().text(
+                                cell.right_center() - egui::vec2(5.0, 0.0),
+                                egui::Align2::RIGHT_CENTER,
+                                marker,
+                                egui::FontId::proportional((opts.font - 2.0).max(10.0)),
+                                pal.accent,
+                            );
+                            let mut label = cell;
+                            label.max.x = rect.left() - 3.0;
+                            ui.set_clip_rect(ui.clip_rect().intersect(label));
+                            ui.set_max_width(label.width().max(0.0));
+                        }
                         let meta = opts.meta.and_then(|m| m.iter().find(|x| x.name == rs.columns[c]));
                         ui.add_space(10.0);
                         match meta {
@@ -223,27 +243,20 @@ pub fn show(
                             .truncate()
                             .selectable(false),
                         );
-                        if let Some((sc, asc)) = opts.sort {
-                            if sc == c {
-                                ui.add_space(6.0);
-                                ui.label(
-                                    RichText::new(if asc { "▲" } else { "▼" }).size(opts.font - 4.0).color(pal.accent),
-                                );
-                            }
-                        }
+                        let hint = if opts.multi_sort { "Click to sort · Shift+click to combine" } else { "Click to sort" };
                         let hit = if let Some(m) = meta {
                             hit.on_hover_text(format!(
-                                "{}  {}{}{}",
+                                "{}  {}{}{}\n{hint}",
                                 m.name,
                                 m.ty,
                                 if m.nullable { "" } else { "  NOT NULL" },
                                 m.default.as_ref().map(|d| format!("  DEFAULT {}", d)).unwrap_or_default()
                             ))
                         } else {
-                            hit.on_hover_text("Click to sort")
+                            hit.on_hover_text(hint)
                         };
                         if hit.clicked() {
-                            events.push(GridEvent::Sort(c));
+                            events.push(GridEvent::Sort(c, opts.multi_sort && ui.input(|i| i.modifiers.shift)));
                         }
                     });
                 }

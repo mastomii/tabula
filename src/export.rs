@@ -89,7 +89,7 @@ impl Output {
 pub struct TableExport {
     output: Output,
     query: PageQuery,
-    keys: Vec<String>,
+    keys: Vec<(String, bool)>,
     columns: Vec<String>,
 }
 
@@ -157,10 +157,10 @@ impl App {
         let Some(query) = workspace::page_query(tab, 1000) else { return };
         let Some(page) = &tab.page else { return };
         let Some(info) = &tab.info else { return };
-        let keys = info.pk_columns();
-        if keys.is_empty() {
+        if !info.columns.iter().any(|c| c.pk) {
             return;
         }
+        let keys = tab.page_keys();
         let columns = page.columns.clone();
         let name = tab.title.clone();
         if let Some(output) = self.csv_output(&name, false) {
@@ -224,7 +224,7 @@ mod tests {
         };
         let path = std::env::temp_dir().join(format!("tabula-export-{}.csv", getrandom::u64().unwrap()));
         let (output, progress) = Output::new(path.clone());
-        TableExport { output, query, keys: vec!["k".into()], columns: vec!["k".into(), "score".into()] }
+        TableExport { output, query, keys: vec![("k".into(), true)], columns: vec!["k".into(), "score".into()] }
             .run(&mut backend);
         progress.result.recv().unwrap().unwrap();
         assert_eq!(progress.state.rows.load(Relaxed), 4);

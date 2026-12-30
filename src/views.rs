@@ -446,7 +446,7 @@ pub(crate) enum TableAct {
     Reload,
     ApplyFilter,
     ClearFilter,
-    Sort(usize),
+    Sort(usize, bool),
     Page(i64),
     PageSize(usize),
     AddRow,
@@ -784,7 +784,7 @@ pub(crate) fn table_view(
                 let workspace::Tab { page, grid: gstate, edits, info, sort, .. } = tab;
                 match page {
                     Some(rs) => {
-                        let sort_idx = sort.as_ref().and_then(|(c, asc)| rs.col(c).map(|i| (i, *asc)));
+                        let sort_idx: Vec<_> = sort.iter().filter_map(|(c, asc)| rs.col(c).map(|i| (i, *asc))).collect();
                         let meta = info.as_ref().map(|i| i.columns.as_slice());
                         let events = grid::show(
                             ui,
@@ -795,7 +795,8 @@ pub(crate) fn table_view(
                                 editable: editable && !tab.loading,
                                 row_offset: tab.offset,
                                 font: settings.data_font,
-                                sort: sort_idx,
+                                sort: &sort_idx,
+                                multi_sort: driver.filterable(),
                                 meta,
                             },
                             gstate,
@@ -803,7 +804,7 @@ pub(crate) fn table_view(
                         );
                         for e in events {
                             match e {
-                                grid::GridEvent::Sort(c) => acts.push(TableAct::Sort(c)),
+                                grid::GridEvent::Sort(c, extend) => acts.push(TableAct::Sort(c, extend)),
                                 grid::GridEvent::Status(s) => cmds.push(Cmd::Status(s)),
                             }
                         }
@@ -825,7 +826,7 @@ pub(crate) fn table_view(
             TableAct::Reload => ws.reload(id),
             TableAct::ApplyFilter => ws.apply_filter(id),
             TableAct::ClearFilter => ws.clear_filter(id),
-            TableAct::Sort(c) => ws.sort_by(id, c),
+            TableAct::Sort(c, extend) => ws.sort_by(id, c, extend),
             TableAct::Page(d) => ws.go_page(id, d),
             TableAct::PageSize(s) => ws.set_page_size(id, s),
             TableAct::AddRow => {
@@ -1151,7 +1152,8 @@ pub(crate) fn query_view(
                         editable: false,
                         row_offset: 0,
                         font: settings.data_font,
-                        sort: tab.result_sort,
+                        sort: tab.result_sort.as_slice(),
+                        multi_sort: false,
                         meta: None,
                     },
                     &mut tab.result_grid,
@@ -1159,7 +1161,7 @@ pub(crate) fn query_view(
                 );
                 for e in events {
                     match e {
-                        grid::GridEvent::Sort(c) => {
+                        grid::GridEvent::Sort(c, _) => {
                             let asc = !matches!(tab.result_sort, Some((sc, true)) if sc == c);
                             tab.result_sort = Some((c, asc));
                             sort_rows(&mut std::sync::Arc::make_mut(rs).rows, c, asc);
