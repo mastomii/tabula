@@ -1003,6 +1003,8 @@ pub(crate) fn query_view(
 ) {
     let ti = ws.active;
     let driver = ws.driver();
+    let loading_more = ws.loading_more(ws.tabs[ti].id, ws.tabs[ti].shown);
+    let mut more = None;
     let tab = &mut ws.tabs[ti];
     let id = tab.id;
 
@@ -1056,7 +1058,7 @@ pub(crate) fn query_view(
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if let Some(rs) = tab.results.get(tab.shown) {
-                        let label = if rs.partial { "Export partial CSV" } else { "Export CSV" };
+                        let label = if rs.more.is_some() { "Export partial CSV" } else { "Export CSV" };
                         if soft_button(ui, pal, label).clicked() {
                             cmds.push(Cmd::Export(
                                 rs.clone(),
@@ -1148,7 +1150,13 @@ pub(crate) fn query_view(
                             if hand(ui.selectable_label(tab.show_messages, format!("{glyph} Messages"))).clicked() {
                                 tab.show_messages = true;
                             }
-                            if ui.available_width() > 300.0 {
+                            if !tab.show_messages && tab.results.get(tab.shown).is_some_and(|rs| rs.more.is_some()) {
+                                if loading_more {
+                                    spinner(ui, pal, 16.0);
+                                } else if soft_button(ui, pal, "Load more").clicked() {
+                                    more = Some(tab.shown);
+                                }
+                            } else if ui.available_width() > 300.0 {
                                 if let Some(rs) = tab.results.get(tab.shown) {
                                     ui.label(RichText::new(format!("{:.1} ms", rs.elapsed_ms)).small().color(pal.dim));
                                 }
@@ -1235,6 +1243,9 @@ pub(crate) fn query_view(
                 }
             }
         });
+    if let Some(index) = more {
+        ws.load_more(id, index);
+    }
     if cancel {
         ws.cancel_script(id);
     }

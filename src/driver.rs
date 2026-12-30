@@ -1206,10 +1206,15 @@ fn percent_decode(s: &str) -> String {
 
 // --- results ------------------------------------------------------------------------------
 
+#[derive(Clone, Debug)]
+pub enum Continuation {
+    BigQuery { job: serde_json::Value, fields: Vec<serde_json::Value>, token: String },
+    DynamoDb(String),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ResultSet {
-    /// The engine stopped fetching while a continuation token remained.
-    pub partial: bool,
+    pub more: Option<Continuation>,
     pub columns: Vec<String>,
     pub rows: Vec<Vec<Cell>>,
     /// Rows changed by a statement that returns no rows.
@@ -1222,12 +1227,12 @@ impl ResultSet {
     pub fn row_label(&self) -> String {
         let n = self.rows.len();
         let unit = if n == 1 { "row" } else { "rows" };
-        let suffix = if self.partial { " (partial)" } else { "" };
+        let suffix = if self.more.is_some() { " (partial)" } else { "" };
         format!("{n} {unit}{suffix}")
     }
 
     pub fn has_rows(&self) -> bool {
-        !self.columns.is_empty()
+        !self.columns.is_empty() || self.more.is_some()
     }
 
     pub fn cell(&self, row: usize, col: usize) -> Option<&Cell> {
@@ -1546,6 +1551,7 @@ pub enum Job {
     /// A page of table data plus its total row count.
     Page(PageQuery, Vec<(String, bool)>),
     Export(Box<crate::export::TableExport>),
+    More(Arc<ResultSet>),
     /// Statements run one after another; stops at the first error.
     Script {
         statements: Vec<String>,
@@ -1559,6 +1565,7 @@ pub enum Job {
 
 pub enum Outcome {
     Exported,
+    More(ResultSet),
     Connected { version: String },
     Tables(Vec<TableRef>),
     Info(TableInfo),
@@ -1643,6 +1650,13 @@ fn handle(cfg: &ConnConfig, backend: &mut Option<Backend>, job: Job) -> Outcome 
         Job::Tables => b.tables().map(Outcome::Tables),
         Job::Info { schema, table } => b.table_info(&schema, &table).map(Outcome::Info),
         Job::Page(q, keys) => b.page(&q, &keys).map(|(rows, total)| Outcome::Page { rows, total }),
+        Job::More(previous) => {
+            let started = Instant::now();
+            b.engine.more(&previous).map(|mut next| {
+                next.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                Outcome::More(next)
+            })
+        }
         Job::Export(export) => {
             export.run(b);
             Ok(Outcome::Exported)

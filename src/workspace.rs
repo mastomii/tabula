@@ -117,6 +117,28 @@ pub struct Tab {
 }
 
 impl Tab {
+    fn append_more(&mut self, index: usize, next: ResultSet) {
+        let Some(rs) = self.results.get_mut(index) else { return };
+        let rs = std::sync::Arc::make_mut(rs);
+        // DynamoDB can introduce attributes in later pages. Earlier columns retain their order.
+        if next.columns.len() > rs.columns.len() {
+            for row in &mut rs.rows {
+                row.resize(next.columns.len(), Cell::Null);
+            }
+            rs.columns = next.columns;
+        }
+        rs.rows.extend(next.rows);
+        rs.more = next.more;
+        rs.elapsed_ms += next.elapsed_ms;
+        if self.shown == index {
+            if let Some((column, asc)) = self.result_sort {
+                crate::views::sort_rows(&mut rs.rows, column, asc);
+                self.result_grid.sel = None;
+            }
+        }
+        self.messages.push((true, format!("Result {} — {}", index + 1, rs.row_label())));
+    }
+
     fn new(id: u64, title: String, kind: TabKind) -> Tab {
         Tab {
             id,
@@ -200,6 +222,7 @@ enum Target {
     Info(u64),
     Page(u64),
     Script(u64),
+    More(u64, usize),
     Apply(u64),
 }
 
@@ -378,7 +401,7 @@ impl Workspace {
         if i < self.tabs.len() && !self.tabs[i].write_in_flight() {
             let id = self.tabs[i].id;
             self.tabs.remove(i);
-            self.pending.retain(|_, t| !matches!(t, Target::Info(x) | Target::Page(x) | Target::Script(x) | Target::Apply(x) if *x == id));
+            self.pending.retain(|_, t| !matches!(t, Target::Info(x) | Target::Page(x) | Target::Script(x) | Target::More(x, _) | Target::Apply(x) if *x == id));
             if self.active >= self.tabs.len() {
                 self.active = self.tabs.len().saturating_sub(1);
             } else if self.active > i {
@@ -522,6 +545,18 @@ impl Workspace {
         pick.map(|s| vec![s.2.clone()]).unwrap_or_default()
     }
 
+    pub fn loading_more(&self, id: u64, index: usize) -> bool {
+        self.pending.values().any(|t| matches!(t, Target::More(t, i) if *t == id && *i == index))
+    }
+
+    pub fn load_more(&mut self, id: u64, index: usize) {
+        let Some(tab) = self.tab(id) else { return };
+        let Some(rs) = tab.results.get(index) else { return };
+        if tab.script.is_none() && rs.more.is_some() && !self.loading_more(id, index) {
+            self.submit(Job::More(rs.clone()), Target::More(id, index));
+        }
+    }
+
     pub fn run_script(&mut self, id: u64, statements: Vec<String>) {
         let Some(tab) = self.tab_mut(id) else { return };
         if tab.script.is_some() || statements.is_empty() {
@@ -535,6 +570,8 @@ impl Workspace {
         tab.show_messages = false;
         tab.result_sort = None;
         tab.result_grid = GridState::default();
+        // Replies for the previous run must never append to the new result at the same index.
+        self.pending.retain(|_, t| !matches!(t, Target::More(x, _) if *x == id));
         self.submit(Job::Script { statements, control }, Target::Script(id));
     }
 
@@ -635,6 +672,18 @@ impl Workspace {
                     if let Some(tab) = self.tab_mut(id) {
                         tab.error = Some(e);
                         tab.loading = false;
+                    }
+                }
+                (Target::More(id, index), Outcome::More(next)) => {
+                    if let Some(tab) = self.tab_mut(id) {
+                        tab.append_more(index, next);
+                    }
+                }
+                (Target::More(id, index), Outcome::Failed(e)) => {
+                    if let Some(tab) = self.tab_mut(id) {
+                        let message = format!("Could not load more rows for Result {}: {e}", index + 1);
+                        status = Some(message.clone());
+                        tab.messages.push((false, message));
                     }
                 }
                 (Target::Script(id), Outcome::Script { results, error, canceled }) => {
@@ -891,7 +940,7 @@ mod tests {
         let mut rs = page();
         assert_eq!(rs.row_label(), "2 rows");
         rs.rows.pop();
-        rs.partial = true;
+        rs.more = Some(crate::driver::Continuation::DynamoDb("next".into()));
         assert_eq!(rs.row_label(), "1 row (partial)");
     }
 
@@ -978,6 +1027,45 @@ mod flow_tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         panic!("timed out");
+    }
+
+    #[test]
+    fn load_more_preserves_failed_pages_and_ignores_superseded_jobs() {
+        let mut cfg = ConnConfig::new(1, Driver::Sqlite);
+        cfg.path = ":memory:".into();
+        let mut ws = Workspace::open(cfg, &egui::Context::default(), 50);
+        wait(&mut ws, |w| !w.busy());
+        ws.new_query("");
+        let id = ws.active_tab().unwrap().id;
+        let page = ResultSet {
+            columns: vec!["z".into()],
+            rows: vec![vec![Cell::Int(2)]],
+            more: Some(crate::driver::Continuation::DynamoDb("next".into())),
+            ..Default::default()
+        };
+        ws.tab_mut(id).unwrap().results.push(page.clone().into());
+        // SQLite rejects the synthetic continuation. The result and token stay available for retry.
+        ws.load_more(id, 0);
+        ws.load_more(id, 0);
+        assert_eq!(ws.session.in_flight, 1);
+        wait(&mut ws, |w| !w.busy());
+        let tab = ws.tab_mut(id).unwrap();
+        assert_eq!(tab.results[0].rows, page.rows);
+        assert!(tab.results[0].more.is_some() && !tab.messages.last().unwrap().0);
+        tab.result_sort = Some((0, true));
+        tab.append_more(0, ResultSet {
+            columns: vec!["z".into(), "a".into()],
+            rows: vec![vec![Cell::Int(1), Cell::Int(4)]],
+            ..Default::default()
+        });
+        assert_eq!(tab.results[0].rows[1], [Cell::Int(2), Cell::Null]);
+        assert!(tab.results[0].more.is_none());
+        tab.results.push(page.into());
+        ws.load_more(id, 1);
+        ws.run_script(id, vec!["SELECT 3".into()]);
+        assert!(!ws.loading_more(id, 1));
+        wait(&mut ws, |w| !w.busy());
+        assert_eq!(ws.tab(id).unwrap().results[0].rows, [vec![Cell::Int(3)]]);
     }
 
     #[test]

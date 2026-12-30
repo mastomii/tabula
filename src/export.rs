@@ -102,7 +102,7 @@ impl TableExport {
                 output.check()?;
                 let (sql, _) = backend.driver.page_sql_with_keys(&query, &keys);
                 let batch = backend.run(&sql).map_err(io::Error::other)?;
-                if batch.partial || batch.columns != columns {
+                if batch.more.is_some() || batch.columns != columns {
                     return Err(io::Error::other("Incomplete result or changed columns. Reload the table and retry."));
                 }
                 output.write(file, &batch)?;
@@ -143,7 +143,7 @@ impl App {
     }
 
     pub fn export_result(&mut self, rows: Arc<ResultSet>, name: String) {
-        if let Some(output) = self.csv_output(&name, rows.partial) {
+        if let Some(output) = self.csv_output(&name, rows.more.is_some()) {
             std::thread::spawn(move || output.finish(|file| output.write(file, &rows)));
         }
     }

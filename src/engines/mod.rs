@@ -40,6 +40,11 @@ pub trait Engine: Send {
     /// Statements that return rows fill `columns`/`rows`; others report `affected`.
     fn run(&mut self, query: &str) -> Result<ResultSet, String>;
 
+    /// Continue a partial result using its server cursor, never a fresh execution.
+    fn more(&mut self, _previous: &ResultSet) -> Result<ResultSet, String> {
+        Err("This engine cannot continue a query result.".into())
+    }
+
     /// Tables, views and collections, sorted by schema then name.
     fn tables(&mut self) -> Result<Vec<TableRef>, String>;
 

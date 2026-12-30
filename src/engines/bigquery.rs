@@ -15,7 +15,7 @@ use sha2::Sha256;
 use super::dynamodb::utc;
 use super::{ddl_from_columns, json_cell, util, Engine};
 use crate::db::Cell;
-use crate::driver::{ColumnInfo, ConnConfig, Driver, RelKind, ResultSet, TableInfo, TableRef};
+use crate::driver::{ColumnInfo, ConnConfig, Continuation, Driver, RelKind, ResultSet, TableInfo, TableRef};
 
 const API: &str = "https://bigquery.googleapis.com/bigquery/v2";
 const SCOPE: &str = "https://www.googleapis.com/auth/bigquery";
@@ -163,6 +163,32 @@ impl BigQuery {
         }
     }
 
+    fn collect_pages(&mut self, job: Value, fields: Vec<Value>, mut page: Value) -> Result<ResultSet, String> {
+        let mut rs = ResultSet {
+            columns: fields.iter().map(|f| f["name"].as_str().unwrap_or("").to_string()).collect(),
+            ..Default::default()
+        };
+        loop {
+            for row in page["rows"].as_array().into_iter().flatten() {
+                let values = row["f"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                rs.rows.push(
+                    fields
+                        .iter()
+                        .enumerate()
+                        .map(|(i, f)| bq_cell(f, &values.get(i).unwrap_or(&Value::Null)["v"]))
+                        .collect(),
+                );
+            }
+            match page["pageToken"].as_str() {
+                Some(t) if rs.rows.len() < MAX_ROWS => page = self.get(&self.results_path(&job, Some(t)))?,
+                token => {
+                    rs.more = token.map(|t| Continuation::BigQuery { job, fields, token: t.to_owned() });
+                    return Ok(rs);
+                }
+            }
+        }
+    }
+
     fn results_path(&self, job: &Value, page_token: Option<&str>) -> String {
         let mut path = format!(
             "/projects/{}/queries/{}?timeoutMs=10000&maxResults=10000",
@@ -209,29 +235,15 @@ impl Engine for BigQuery {
         if fields.is_empty() {
             return Ok(ResultSet { affected: Some(0), ..Default::default() });
         }
-        let mut rs = ResultSet {
-            columns: fields.iter().map(|f| f["name"].as_str().unwrap_or("").to_string()).collect(),
-            ..Default::default()
+        self.collect_pages(job, fields, page)
+    }
+
+    fn more(&mut self, previous: &ResultSet) -> Result<ResultSet, String> {
+        let Some(Continuation::BigQuery { job, fields, token }) = &previous.more else {
+            return Err("Missing BigQuery page token.".into());
         };
-        loop {
-            for row in page["rows"].as_array().into_iter().flatten() {
-                let values = row["f"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-                rs.rows.push(
-                    fields
-                        .iter()
-                        .enumerate()
-                        .map(|(i, f)| bq_cell(f, &values.get(i).unwrap_or(&Value::Null)["v"]))
-                        .collect(),
-                );
-            }
-            match page["pageToken"].as_str() {
-                Some(t) if rs.rows.len() < MAX_ROWS => page = self.get(&self.results_path(&job, Some(t)))?,
-                token => {
-                    rs.partial = token.is_some();
-                    return Ok(rs);
-                }
-            }
-        }
+        let page = self.get(&self.results_path(job, Some(token)))?;
+        self.collect_pages(job.clone(), fields.clone(), page)
     }
 
     fn tables(&mut self) -> Result<Vec<TableRef>, String> {
@@ -433,7 +445,7 @@ fn enc(s: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::sync::mpsc::{channel, Receiver};
@@ -447,7 +459,7 @@ mod tests {
 
     /// A local HTTP server that answers each request with the next canned (status, JSON body)
     /// and reports every request it received as (request line and headers, body).
-    fn serve(replies: Vec<(u16, String)>) -> (String, Receiver<(String, String)>) {
+    pub(in crate::engines) fn serve(replies: Vec<(u16, String)>) -> (String, Receiver<(String, String)>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (tx, rx) = channel();
@@ -519,6 +531,32 @@ mod tests {
         verifier.verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &signature).unwrap();
         assert!(verifier.verify(b"tampered", &signature).is_err());
         assert!(ServiceAccount::from_json(r#"{"client_email":"x"}"#).is_err());
+    }
+
+    #[test]
+    fn load_more_uses_the_existing_bigquery_job() {
+        let first = json!({
+            "jobReference":{"projectId":"p","jobId":"j1","location":"EU"},
+            "schema":{"fields":[{"name":"n","type":"INTEGER"}]}, "pageToken":"tok/2",
+            "rows":vec![Value::Null; MAX_ROWS]
+        });
+        let (url, requests) = serve(vec![
+            (200, "{}".into()),
+            (200, first.to_string()),
+            (200, r#"{"rows":[{"f":[{"v":"42"}]}]}"#.into()),
+        ]);
+        let mut cfg = ConnConfig::new(1, Driver::BigQuery);
+        cfg.params.insert("project".into(), "p".into());
+        cfg.params.insert("endpoint".into(), url);
+        let mut db = connect(&cfg).unwrap();
+        let rs = db.run("SELECT n FROM t").unwrap();
+        assert_eq!(rs.rows.len(), MAX_ROWS);
+        let next = db.more(&rs).unwrap();
+        assert_eq!(next.rows, [vec![Cell::Int(42)]]);
+        assert!(next.more.is_none());
+        let request = requests.try_iter().last().unwrap().0;
+        assert!(request.starts_with("GET /bigquery/v2/projects/p/queries/j1?"));
+        assert!(request.contains("&location=EU&pageToken=tok%2F2 "));
     }
 
     /// The token exchange and the paging of a query, against recorded responses.
