@@ -18,6 +18,7 @@ pub struct GridState {
     pub editing: Option<Editing>,
     scroll_to: Option<usize>,
     hidden: BTreeSet<usize>,
+    frozen: Option<usize>,
     schema: Option<egui::Id>,
 }
 
@@ -28,8 +29,12 @@ impl GridState {
         if self.schema != Some(schema) {
             self.schema = Some(schema);
             self.hidden.clear();
+            self.frozen = None;
         }
-        (0..columns.len()).filter(|c| !self.hidden.contains(c)).collect()
+        self.frozen
+            .into_iter()
+            .chain((0..columns.len()).filter(|c| Some(*c) != self.frozen && !self.hidden.contains(c)))
+            .collect()
     }
 
     fn can_hide(&self, ncol: usize) -> bool {
@@ -41,6 +46,9 @@ impl GridState {
             return;
         }
         self.hidden.insert(c);
+        if self.frozen == Some(c) {
+            self.frozen = None;
+        }
         if let Some((r, selected)) = self.sel {
             if selected == c {
                 let next = (c + 1..ncol).chain((0..c).rev()).find(|i| !self.hidden.contains(i));
@@ -183,7 +191,8 @@ pub fn show(
         }
     };
 
-    if ncol == 0 {
+    let visible = state.visible_columns(&rs.columns);
+    if visible.is_empty() {
         ui.centered_and_justified(|ui| {
             ui.label(RichText::new("No columns").color(pal.faint));
         });
@@ -197,7 +206,6 @@ pub fn show(
         }
     }
 
-    let visible = state.visible_columns(&rs.columns);
     keyboard(ui, rs, state, &mut edits, editable, nrows, &visible, &mut events);
 
     // Column widths from the header and the first rows.
@@ -215,6 +223,25 @@ pub fn show(
         })
         .collect();
     let num_w = ((nrows + opts.row_offset).max(1).to_string().len() as f32 * char_w + 22.0).max(44.0);
+    let frozen = state.frozen;
+    let viewport = ui.available_rect_before_wrap().intersect(ui.clip_rect());
+    let frozen_w = widths[0].min((viewport.width() * 0.4).max(44.0));
+    // Keep the table's virtual rows and vertical clipping. Only the two fixed cells
+    // use their viewport x instead of the scroll area's translated x.
+    let fixed_cell = |ui: &mut egui::Ui, column: Option<usize>| {
+        if frozen.is_none() || (column.is_some() && column != frozen) {
+            return None;
+        }
+        let mut rect = ui.max_rect();
+        rect.min.x = viewport.left() + if column.is_some() { num_w } else { 0.0 };
+        rect.max.x = rect.min.x + if column.is_some() { frozen_w } else { num_w };
+        let mut clip = rect.intersect(viewport);
+        clip.min.y = clip.min.y.max(ui.clip_rect().top());
+        clip.max.y = clip.max.y.min(ui.clip_rect().bottom());
+        let mut fixed = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+        fixed.set_clip_rect(clip);
+        Some(fixed)
+    };
 
     let mut acts: Vec<Act> = Vec::new();
     let mut commit_edit: Option<(usize, usize, String)> = None;
@@ -237,8 +264,14 @@ pub fn show(
                 0.0,
                 line,
             );
+            if frozen.is_some() {
+                // Clip both painting and hit testing, including column resize handles.
+                let mut scroll_clip = clip;
+                scroll_clip.min.x = viewport.left() + num_w + frozen_w;
+                ui.set_clip_rect(scroll_clip);
+            }
             let mut tb = TableBuilder::new(ui)
-                .id_salt(&visible)
+                .id_salt((&visible, frozen))
                 .striped(false)
                 .resizable(true)
                 .cell_layout(egui::Layout::left_to_right(Align::Center))
@@ -247,14 +280,20 @@ pub fn show(
                 .max_scroll_height(f32::INFINITY)
                 .auto_shrink([false, false])
                 .column(Column::exact(num_w).resizable(false));
-            for w in &widths {
-                tb = tb.column(Column::initial(*w).at_least(44.0).clip(true));
+            for (&c, &w) in visible.iter().zip(&widths) {
+                tb = tb.column(if frozen == Some(c) {
+                    Column::exact(frozen_w).resizable(false)
+                } else {
+                    Column::initial(w).at_least(44.0).clip(true)
+                });
             }
             if let Some(r) = scroll_to {
                 tb = tb.scroll_to_row(r, None);
             }
             tb.header(header_h, |mut header| {
                 header.col(|ui| {
+                    let mut fixed = fixed_cell(ui, None);
+                    let ui = fixed.as_mut().unwrap_or(ui);
                     grid_lines(ui.painter(), ui.max_rect());
                     ui.spacing_mut().interact_size.y = header_h - 4.0;
                     ui.spacing_mut().button_padding = egui::vec2(5.0, 2.0);
@@ -266,12 +305,21 @@ pub fn show(
                 });
                 for &c in &visible {
                     header.col(|ui| {
+                        let mut fixed = fixed_cell(ui, Some(c));
+                        let ui = fixed.as_mut().unwrap_or(ui);
                         let cell = ui.max_rect();
                         let hit = crate::widgets::hand(ui.interact(cell, opts.id.with(("hdr", c)), egui::Sense::click()));
                         if hit.hovered() {
                             ui.painter().rect_filled(cell, 0.0, pal.hover);
                         }
                         grid_lines(ui.painter(), cell);
+                        if frozen == Some(c) {
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_max(cell.left_bottom() - egui::vec2(0.0, 2.0), cell.max),
+                                0.0,
+                                pal.accent,
+                            );
+                        }
                         if let Some((rank, (_, asc))) = opts.sort.iter().enumerate().find(|(_, (i, _))| *i == c) {
                             let arrow = if *asc { "▲" } else { "▼" };
                             let marker = if opts.sort.len() > 1 {
@@ -331,6 +379,11 @@ pub fn show(
                             events.push(GridEvent::Sort(c, opts.multi_sort && ui.input(|i| i.modifiers.shift)));
                         }
                         hit.context_menu(|ui| {
+                            let label = if frozen == Some(c) { "Unfreeze column" } else { "Freeze column" };
+                            if ui.add_enabled(state.editing.is_none(), egui::Button::new(label)).clicked() {
+                                state.frozen = (frozen != Some(c)).then_some(c);
+                                ui.close_menu();
+                            }
                             if ui.add_enabled(state.can_hide(ncol), egui::Button::new("Hide column")).clicked() {
                                 state.hide(c, ncol);
                                 ui.close_menu();
@@ -345,9 +398,15 @@ pub fn show(
                     let r = row.index();
                     let is_new = r >= base_rows;
                     let is_deleted = !is_new && edits.as_ref().map(|e| e.deleted.contains(&r)).unwrap_or(false);
-                    row.set_selected(state.sel.map(|s| s.0) == Some(r));
+                    let selected = state.sel.map(|s| s.0) == Some(r);
+                    row.set_selected(selected);
                     row.col(|ui| {
+                        let mut fixed = fixed_cell(ui, None);
+                        let ui = fixed.as_mut().unwrap_or(ui);
                         let cell_rect = ui.max_rect();
+                        if selected && frozen.is_some() {
+                            ui.painter().rect_filled(cell_rect, 0.0, pal.selection);
+                        }
                         if is_deleted {
                             ui.painter().rect_filled(cell_rect, 0.0, pal.red.gamma_multiply(0.22));
                         } else if is_new {
@@ -367,8 +426,18 @@ pub fn show(
                         });
                     });
                     for &c in &visible {
-                        let (rect, resp) = row.col(|ui| {
+                        let mut fixed_response = None;
+                        let (_, resp) = row.col(|ui| {
+                            let mut fixed = fixed_cell(ui, Some(c));
+                            let ui = fixed.as_mut().unwrap_or(ui);
                             let cell_rect = ui.max_rect();
+                            if frozen == Some(c) {
+                                fixed_response =
+                                    Some(ui.interact(cell_rect, opts.id.with(("fixed", r, c)), egui::Sense::click()));
+                                if selected {
+                                    ui.painter().rect_filled(cell_rect, 0.0, pal.selection);
+                                }
+                            }
                             let changed =
                                 !is_new && edits.as_ref().map(|e| e.changed.contains_key(&(r, c))).unwrap_or(false);
                             if is_deleted {
@@ -397,6 +466,12 @@ pub fn show(
                                 if ed.focus {
                                     resp.request_focus();
                                     ed.focus = false;
+                                }
+                                if frozen.is_some() && frozen != Some(c) {
+                                    // The outer ScrollArea knows only its full width, not the fixed band.
+                                    let mut target = cell_rect;
+                                    target.min.x -= num_w + frozen_w;
+                                    ui.scroll_to_rect(target, None);
                                 }
                                 if resp.lost_focus() {
                                     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -432,7 +507,7 @@ pub fn show(
                                 cell_frame(ui.painter(), cell_rect, pal.accent);
                             }
                         });
-                        let _ = rect;
+                        let resp = fixed_response.unwrap_or(resp);
                         if resp.clicked() || resp.secondary_clicked() {
                             state.sel = Some((r, c));
                         }
@@ -643,10 +718,11 @@ fn keyboard(
     if down && r + 1 < nrows {
         nr = r + 1;
     }
-    if left {
-        nc = visible.iter().rev().copied().find(|&i| i < c).unwrap_or(c);
-    } else if right || tab {
-        nc = visible.iter().copied().find(|&i| i > c).unwrap_or(c);
+    if left || right || tab {
+        if let Some(index) = visible.iter().position(|&i| i == c) {
+            let next = if left { index.saturating_sub(1) } else { index + 1 };
+            nc = visible.get(next).copied().unwrap_or(c);
+        }
     }
     if (nr, nc) != (r, c) {
         state.sel = Some((nr, nc));
@@ -731,6 +807,87 @@ pub fn tint(c: Color32, a: f32) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frozen_cells_stay_aligned_and_receive_clicks_after_horizontal_scroll() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("frozen-grid");
+        let rs = ResultSet {
+            columns: (0..10).map(|i| format!("field{i}")).collect(),
+            rows: vec![(0..10).map(Cell::Int).collect()],
+            ..Default::default()
+        };
+        let mut state = GridState::default();
+        state.visible_columns(&rs.columns);
+        state.frozen = Some(3);
+        let draw = |state: &mut GridState, offset: f32, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 220.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let scroll_id = ui.make_persistent_id(egui::Id::new(id.with("hscroll")));
+                    let mut scroll = egui::scroll_area::State::default();
+                    scroll.offset.x = offset;
+                    scroll.store(ctx, scroll_id);
+                    let opts = GridOpts {
+                        id,
+                        editable: false,
+                        row_offset: 0,
+                        font: 13.0,
+                        compact: false,
+                        sort: &[],
+                        multi_sort: false,
+                        meta: None,
+                    };
+                    show(ui, &Palette::dark(), &rs, opts, state, None);
+                });
+            });
+        };
+        let header = |c: usize| ctx.read_response(id.with(("hdr", c))).unwrap();
+        draw(&mut state, 0.0, vec![]);
+        let fixed = header(3).rect;
+        let moving = header(0).rect;
+        draw(&mut state, 120.0, vec![]);
+        // egui swaps current and previous widget rectangles at the end of each pass.
+        // Settle the scrolled layout before reading hit targets between frames.
+        draw(&mut state, 120.0, vec![]);
+        assert_eq!(header(3).rect, fixed);
+        assert!(header(0).rect.left() < moving.left());
+        let cell = ctx.read_response(id.with(("fixed", 0usize, 3usize))).unwrap();
+        assert_eq!(cell.rect.x_range(), fixed.x_range());
+        let pos = cell.rect.center();
+        for pressed in [true, false] {
+            let event = egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            draw(&mut state, 120.0, vec![egui::Event::PointerMoved(pos), event]);
+        }
+        assert_eq!(state.sel, Some((0, 3)));
+        draw(
+            &mut state,
+            120.0,
+            vec![egui::Event::Key {
+                key: egui::Key::ArrowRight,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(state.sel, Some((0, 0)));
+        state.hide(3, 10);
+        assert_eq!(state.frozen, None);
+        assert_eq!(state.visible_columns(&rs.columns), [0, 1, 2, 4, 5, 6, 7, 8, 9]);
+        state.frozen = Some(2);
+        assert!(state.visible_columns(&[]).is_empty());
+        assert_eq!(state.frozen, None);
+    }
 
     #[test]
     fn hiding_columns_keeps_a_visible_selection_and_resets_on_schema_change() {
