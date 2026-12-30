@@ -25,7 +25,7 @@ Electron and no JVM: it starts instantly, pages through large tables without sta
 talks to 18 engines through a single interface.
 
 - **One client, 18 engines** - PostgreSQL, MySQL, SQL Server, ClickHouse, MongoDB, Redis,
-  DuckDB and more, every one tested against a live server.
+  DuckDB and more. See [engine coverage](#supported-engines) for test environments.
 - **Over SSH** - reach databases behind a bastion with a built-in SSH tunnel: password, key file
   or agent login, host keys checked and remembered.
 - **Paste a URL to connect** - `postgres://…`, `mongodb+srv://…`, `jdbc:sqlserver://…`, a libpq
@@ -33,8 +33,8 @@ talks to 18 engines through a single interface.
 - **Edits you can review** - grid changes are collected into a commit you inspect first, then
   applied in one transaction where the engine supports it.
 - **Safe mode** - production connections ask before running anything that changes data.
-- **Secrets stay in your OS keychain** - passwords and tokens are kept in Windows Credential
-  Manager, macOS Keychain or the Secret Service, never in the config file.
+- **OS keychain integration** - passwords and tokens are kept in Windows Credential
+  Manager, macOS Keychain or the Secret Service when available. See [storage details](#where-data-is-stored).
 - **Optional master password** - encrypt every saved connection with a password only you know,
   with a recovery key in case you forget it, a lock screen and automatic lock when idle.
 - **Fluid, quiet UI** - light and dark themes with a crossfade, eased hovers, sliding tabs and
@@ -99,8 +99,7 @@ talks to 18 engines through a single interface.
 
 ## Supported engines
 
-Every engine has been tested against a real server in Docker, or against the vendor's local
-emulator for the two cloud services.
+The table lists the server versions, bundled engines and emulators used for testing.
 
 | Category | Engine | Tested against | Cargo feature |
 |---|---|---|:---:|
@@ -149,12 +148,12 @@ Get them from the [latest release](../../releases/latest).
 
 | File | What it is |
 | --- | --- |
-| `tabula-0.4.0-setup.exe` | Installer for Windows 10 and 11 (x64). Installs for your user without asking for admin, adds a Start menu entry and can open `.sqlite` and `.duckdb` files. |
-| `tabula-0.4.0-windows-x64-portable.zip` | Portable build. Unzip anywhere and run `tabula.exe`. Connections and settings stay in the `data` folder beside it. |
-| `tabula-0.4.0-macos-universal.dmg` | macOS 11 or later, Apple silicon and Intel. Drag Tabula to Applications. |
-| `tabula-0.4.0-macos-universal.zip` | The same app, zipped. |
-| `tabula-0.4.0-linux-x86_64.tar.gz` | Linux on x86_64, glibc 2.35 or later (Ubuntu 22.04, Debian 12, Fedora 36 and newer). Unpack and run `./install.sh` to add it to your applications menu. |
-| `tabula-0.4.0-linux-aarch64.tar.gz` | The same for 64-bit ARM. |
+| `tabula-0.5.0-setup.exe` | Installer for Windows 10 and 11 (x64). Installs for your user without asking for admin, adds a Start menu entry and can open `.sqlite` and `.duckdb` files. |
+| `tabula-0.5.0-windows-x64-portable.zip` | Portable build. Unzip anywhere and run `tabula.exe`. Connections and settings stay in the `data` folder beside it. |
+| `tabula-0.5.0-macos-universal.dmg` | macOS 11 or later, Apple silicon and Intel. Drag Tabula to Applications. |
+| `tabula-0.5.0-macos-universal.zip` | The same app, zipped. |
+| `tabula-0.5.0-linux-x86_64.tar.gz` | Linux on x86_64, glibc 2.35 or later (Ubuntu 22.04, Debian 12, Fedora 36 and newer). Unpack and run `./install.sh` to add it to your applications menu. |
+| `tabula-0.5.0-linux-aarch64.tar.gz` | The same for 64-bit ARM. |
 
 The files are not code-signed yet. On Windows, SmartScreen may warn about an unrecognized app:
 choose **More info → Run anyway**. On macOS, the first launch is blocked: right-click Tabula, choose
@@ -162,6 +161,41 @@ choose **More info → Run anyway**. On macOS, the first launch is blocked: righ
 `SHA256SUMS.txt` on the release page lists checksums for every file.
 
 <br />
+
+## Updates
+
+In **Settings → Updates**, click **Check for updates** to check GitHub for a newer stable
+release. By default, Tabula only shows a notification when an update is available.
+
+Enable **Automatically check for and download updates** to check at startup and every
+24 hours while the app is running and unlocked. A notification shows download progress.
+Tabula verifies the file size and SHA-256 checksum before offering **Install** and again
+when you click it. Use **Show update** to reopen a dismissed notification.
+
+Installation always requires a click. On installed Windows copies, **Install** starts the
+installer. On portable Windows, macOS and Linux, it opens the package for manual installation.
+
+## Working with queries and tables
+
+- **SQL editor** — Open and save SQL files from **File**. Enable **Wrap lines** per tab.
+  Press `Ctrl+Space` for table names and columns from open tables with loaded metadata.
+- **Query history** — Enable **File → Query history** separately for each connection.
+  Search, pin or reopen a query in a new tab without running it. Choose how many recent
+  queries to keep. History skips submissions over 16 KiB.
+- **Query results** — Cancel queued scripts or interrupt a running SQLite query.
+  Other drivers check for cancellation between statements. Use **Load more** to continue
+  partial BigQuery and DynamoDB results.
+- **Grid** — Combine filters with **AND** or **OR**. Shift-click headers to sort by multiple
+  columns. Right-click a header to freeze or hide a column. Press `Space` on a selected
+  cell to inspect the row. Open supported SQLite foreign keys in a new tab.
+- **Large tables** — Disable **Count all rows** in the page-size menu or **More** to skip
+  repeated counts. Export the current page or, for supported SQL tables with a primary key,
+  all matching rows. You can track and cancel a background export.
+
+> [!IMPORTANT]
+> Query history is off by default. SQL can contain secrets. Without a master password,
+> saved queries are plain text in `connections.json`, even when the OS keychain stores
+> your connection password.
 
 ## Connecting over SSH
 
@@ -251,7 +285,7 @@ cargo build --release --no-default-features                       # built-in eng
 cargo build --release --no-default-features --features "mongodb redis"
 ```
 
-An engine left out still appears in the list, and connecting to it names the feature to enable.
+The connection picker marks omitted engines as **Unavailable**. Hover over one to see which Cargo feature to enable.
 
 **Live tests.** Each engine has `#[ignore]`d tests that run against a real server. The command
 that starts the server is in the test's ignore message, for example:
@@ -276,14 +310,19 @@ powershell -ExecutionPolicy Bypass -File packaging\package.ps1
 
 | Shortcut | Action |
 |---|---|
-| `Ctrl+P` / `Ctrl+K` | Quick finder for connections and tables |
+| `Ctrl+P` / `Ctrl+K` | Quick finder for connections, tables, open tabs and actions |
 | `Ctrl+N` | New connection |
 | `Ctrl+Shift+N` | New connection from a URL |
 | `Ctrl+O` | Open a SQLite or DuckDB file |
 | `Ctrl+T` / `Ctrl+W` | New query tab / close tab |
 | `Ctrl+Tab` | Next tab |
-| `Ctrl+Enter` | Run the statement under the cursor |
-| `Ctrl+S` | Review and commit pending edits |
+| `Ctrl+Shift+O` | Open a SQL file in the active workspace |
+| `Ctrl+Space` | Suggest SQL table or column names |
+| `Ctrl+Enter` | Run the selection or the statement under the cursor |
+| `Ctrl+Shift+Enter` | Run the entire script |
+| `Ctrl+S` | Save SQL in the editor or review pending grid edits for commit |
+| `Ctrl+Shift+S` | Save SQL as a new file |
+| `Space` | Inspect the selected grid row |
 | `Ctrl+R` / `F5` | Reload |
 | `Ctrl+B` | Show or hide the sidebar |
 
@@ -301,16 +340,16 @@ Tabula keeps everything in one data folder, chosen in this order:
 
 The data folder holds:
 
-- `connections.json` - saved connections and settings, without secrets. With a master password,
-  the connections in it are encrypted.
+- `connections.json` - saved connections, settings and optional query history. A master password
+  encrypts the connections and their history.
+- `updates/` - packages downloaded when automatic updates are enabled.
 - `known_hosts` - SSH host keys trusted on first connection. Delete a line to accept a server's new key.
 - `sample.sqlite` - the sample database, created on first launch.
 
 Passwords, SSH passwords, key passphrases, tokens and connection URIs that carry credentials are
 stored in the operating system's credential store (Windows Credential Manager, macOS Keychain or
-the Secret Service), one entry per connection. They are never written to `connections.json`. Only
-when no credential store is available (for example a Linux system without a Secret Service) are
-they kept in the file instead, and Tabula says so in the connection dialog and under
+the Secret Service), one entry per connection. When no credential store is available,
+Tabula keeps them in the file and warns you in the connection dialog and under
 **Settings → Storage**. Secrets longer than one entry allows, such as AWS session tokens, are split
 across several entries. On macOS and Linux `connections.json` is readable by your user only. If it
 cannot be read, Tabula moves it aside as `connections.unreadable.json` rather than overwrite it.
@@ -325,6 +364,8 @@ passes) and once under a recovery key, 160 random bits shown when you set the pa
 
 - Tabula opens on a lock screen and asks for the password. **Lock now** locks at once, and it can
   lock itself after 5, 15, 30 or 60 idle minutes. Locking closes every open connection.
+  After unlocking in the same session, you can recover query drafts and review grid edits
+  without replaying writes. Save SQL files before exiting to keep them across restarts.
 - **Forgot password?** opens it with the recovery key; you then choose a new password and get a
   new recovery key.
 - Changing the password keeps the recovery key. **New recovery key…**, a reset through the
