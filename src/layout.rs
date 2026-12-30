@@ -3,6 +3,26 @@
 
 use super::*;
 
+fn visible_tables<'a>(tables: &'a [TableRef], filter: &str, show_views: bool) -> impl Iterator<Item = &'a TableRef> {
+    let filter = filter.trim().to_lowercase();
+    tables.iter().filter(move |t| {
+        (show_views || t.kind != RelKind::View) && (filter.is_empty() || t.name.to_lowercase().contains(&filter))
+    })
+}
+
+#[test]
+fn filtering_distinguishes_hidden_views_from_missing_names() {
+    let tables = [
+        TableRef { schema: "main".into(), name: "orders".into(), kind: RelKind::Table },
+        TableRef { schema: "main".into(), name: "OrderSummary".into(), kind: RelKind::View },
+    ];
+    assert_eq!(visible_tables(&[], "", true).count(), 0);
+    assert_eq!(visible_tables(&tables, " ORDER ", true).count(), 2);
+    assert_eq!(visible_tables(&tables, "summary", false).count(), 0);
+    assert_eq!(visible_tables(&tables, "summary", true).count(), 1);
+    assert_eq!(visible_tables(&tables, "missing", true).count(), 0);
+}
+
 impl App {
     pub(crate) fn sidebar(&mut self, ctx: &egui::Context, pal: &Palette, cmds: &mut Vec<Cmd>) {
         let hidden = self.saved.settings.sidebar_hidden;
@@ -164,9 +184,22 @@ impl App {
             return;
         };
 
+        if matches!(ws.state, ConnState::Failed(_)) {
+            if !ws.tabs.is_empty() && soft_button(ui, pal, "Reconnect").clicked() {
+                cmds.push(Cmd::Reconnect);
+            }
+            return;
+        }
         let mut refresh = false;
         let listing = ws.tables_loading;
-        sidebar_section(ui, pal, "Tables", Some(ws.tables.len()), |ui| {
+        let count = (!listing && ws.tables_error.is_none()).then(|| {
+            if show_views && ws.filter.trim().is_empty() {
+                ws.tables.len()
+            } else {
+                visible_tables(&ws.tables, &ws.filter, show_views).count()
+            }
+        });
+        sidebar_section(ui, pal, "Tables", count, |ui| {
             let hint = if listing { "Loading tables…" } else { "Refresh table list" };
             if refresh_button(ui, pal, true, listing).on_hover_text(hint).clicked() {
                 refresh = true;
@@ -179,11 +212,38 @@ impl App {
             field(&mut ws.filter).hint_text("Filter tables").desired_width(f32::INFINITY).margin(egui::vec2(10.0, 6.0)),
         );
         ui.add_space(6.0);
-        if ws.tables_loading && ws.tables.is_empty() {
-            skeleton(ui, pal, 7, 32.0);
+        if let Some(error) = &ws.tables_error {
+            ui.label(RichText::new("Could not load tables").color(pal.red)).on_hover_text(error);
+            if soft_button(ui, pal, "Retry").clicked() {
+                ws.refresh_tables();
+            }
+            if visible_tables(&ws.tables, &ws.filter, show_views).next().is_none() {
+                return;
+            }
+        }
+        let visible: Vec<_> = visible_tables(&ws.tables, &ws.filter, show_views).collect();
+        if visible.is_empty() {
+            if ws.tables_loading {
+                skeleton(ui, pal, 7, 32.0);
+            } else if ws.tables.is_empty() {
+                ui.label(RichText::new("No tables yet").color(pal.dim));
+                if !ws.tabs.is_empty() && soft_button(ui, pal, "New query").clicked() {
+                    cmds.push(Cmd::NewQuery(String::new()));
+                }
+            } else if !show_views && visible_tables(&ws.tables, &ws.filter, true).next().is_some() {
+                ui.label(RichText::new("Views are hidden").color(pal.dim));
+                if soft_button(ui, pal, "Show views").clicked() {
+                    self.saved.settings.show_views = true;
+                    self.persist();
+                }
+            } else {
+                ui.label(RichText::new("No matching tables").color(pal.dim));
+                if soft_button(ui, pal, "Clear filter").clicked() {
+                    ws.filter.clear();
+                }
+            }
             return;
         }
-        let filter = ws.filter.trim().to_lowercase();
         let schemas = ws.schemas();
         let multi = schemas.len() > 1;
         let active = ws.active_tab().and_then(|t| t.table().map(|(s, n, _)| (s.to_string(), n.to_string())));
@@ -192,7 +252,11 @@ impl App {
         egui::ScrollArea::vertical().id_salt("table-list").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             for schema in &schemas {
-                let collapsed = ws.collapsed.contains(schema) && filter.is_empty();
+                let mut tables = visible.iter().copied().filter(|t| &t.schema == schema).peekable();
+                if tables.peek().is_none() {
+                    continue;
+                }
+                let collapsed = ws.collapsed.contains(schema) && ws.filter.trim().is_empty();
                 if multi {
                     if schema_row(ui, pal, schema, !collapsed).clicked() {
                         toggle = Some(schema.clone());
@@ -201,13 +265,7 @@ impl App {
                         continue;
                     }
                 }
-                for t in ws.tables.iter().filter(|t| &t.schema == schema) {
-                    if !show_views && t.kind == RelKind::View {
-                        continue;
-                    }
-                    if !filter.is_empty() && !t.name.to_lowercase().contains(&filter) {
-                        continue;
-                    }
+                for t in tables {
                     let is_active = active.as_ref().map(|(s, n)| s == &t.schema && n == &t.name).unwrap_or(false);
                     let r = table_row(ui, pal, &t.name, t.kind, is_active, multi);
                     if r.clicked() {
@@ -233,9 +291,6 @@ impl App {
                         }
                     });
                 }
-            }
-            if ws.tables.is_empty() && !ws.tables_loading {
-                ui.label(RichText::new("No tables").color(pal.faint));
             }
         });
         if let Some(s) = toggle {
@@ -317,7 +372,8 @@ impl App {
             }
             tab_bar(ui, pal, ws, settings.sidebar_hidden, cmds);
             let Some(tab) = ws.tabs.get(ws.active) else {
-                connected_empty(ui, pal, ws);
+                let visible = visible_tables(&ws.tables, &ws.filter, settings.show_views).next().is_some();
+                connected_empty(ui, pal, ws, settings.sidebar_hidden, visible, cmds);
                 return;
             };
             // Each tab's content fades in when it is shown.

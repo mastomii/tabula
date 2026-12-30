@@ -393,7 +393,14 @@ pub(crate) fn failed_card(
     });
 }
 
-pub(crate) fn connected_empty(ui: &mut egui::Ui, pal: &Palette, ws: &Workspace) {
+pub(crate) fn connected_empty(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    ws: &mut Workspace,
+    sidebar_hidden: bool,
+    visible: bool,
+    cmds: &mut Vec<Cmd>,
+) {
     ui.vertical_centered(|ui| {
         ui.add_space((ui.available_height() * 0.3).max(20.0));
         match ws.state {
@@ -407,10 +414,31 @@ pub(crate) fn connected_empty(ui: &mut egui::Ui, pal: &Palette, ws: &Workspace) 
                     ui.label(RichText::new("through SSH").size(12.0).color(pal.faint));
                 }
             }
+            _ if ws.tables_loading && !visible => {
+                matrix_loader(ui, pal, 4.0);
+                ui.label(RichText::new("Loading tables…").color(pal.dim));
+            }
+            _ if ws.tables_error.is_some() && sidebar_hidden => {
+                ui.label(RichText::new("Could not load tables").color(pal.red))
+                    .on_hover_text(ws.tables_error.as_deref().unwrap_or_default());
+                if accent_button(ui, pal, "Retry").clicked() {
+                    ws.refresh_tables();
+                }
+            }
+            _ if sidebar_hidden && !ws.tables.is_empty() => {
+                if accent_button(ui, pal, "Show tables").clicked() {
+                    cmds.push(Cmd::ToggleSidebar);
+                }
+            }
             _ => {
-                ui.label(RichText::new("Pick a table on the left").size(16.0).color(pal.text));
-                ui.add_space(6.0);
-                ui.label(RichText::new("or press Ctrl+T to write a SQL query").color(pal.faint));
+                if ws.tables.is_empty() && ws.tables_error.is_none() {
+                    ui.label(RichText::new("No tables yet").size(16.0).color(pal.text));
+                } else if visible {
+                    ui.label(RichText::new("Pick a table on the left").size(16.0).color(pal.text));
+                }
+                if accent_button(ui, pal, "New query").on_hover_text("Ctrl+T").clicked() {
+                    cmds.push(Cmd::NewQuery(String::new()));
+                }
             }
         }
     });

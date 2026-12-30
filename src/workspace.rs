@@ -185,6 +185,7 @@ pub struct Workspace {
     pub version: String,
     pub tables: Vec<TableRef>,
     pub tables_loading: bool,
+    pub tables_error: Option<String>,
     pub collapsed: HashSet<String>,
     pub filter: String,
     pub tabs: Vec<Tab>,
@@ -205,6 +206,7 @@ impl Workspace {
             version: String::new(),
             tables: Vec::new(),
             tables_loading: true,
+            tables_error: None,
             collapsed: HashSet::new(),
             filter: String::new(),
             tabs: Vec::new(),
@@ -241,6 +243,7 @@ impl Workspace {
         self.pending.clear();
         self.state = ConnState::Connecting;
         self.tables_loading = true;
+        self.tables_error = None;
         self.submit(Job::Connect, Target::Connect);
         for t in &mut self.tabs {
             t.loading = false;
@@ -249,7 +252,11 @@ impl Workspace {
     }
 
     pub fn refresh_tables(&mut self) {
+        if !matches!(self.state, ConnState::Ready) {
+            return;
+        }
         self.tables_loading = true;
+        self.tables_error = None;
         self.submit(Job::Tables, Target::Tables);
     }
 
@@ -489,12 +496,14 @@ impl Workspace {
                 }
                 (Target::Tables, Outcome::Tables(t)) => {
                     self.tables = t;
-                    self.tables_loading = false;
+                    self.tables_error = None;
+                    self.tables_loading = self.pending.values().any(|t| matches!(t, Target::Tables));
                 }
                 (Target::Tables, Outcome::Failed(e)) => {
-                    self.tables_loading = false;
-                    if !matches!(self.state, ConnState::Failed(_)) {
+                    self.tables_loading = self.pending.values().any(|t| matches!(t, Target::Tables));
+                    if !self.tables_loading {
                         status = Some(format!("Could not list tables: {}", e));
+                        self.tables_error = Some(e);
                     }
                 }
                 (Target::Info(id), Outcome::Info(info)) => {
@@ -895,6 +904,19 @@ mod flow_tests {
         assert_eq!(first.messages, vec![(false, "Query canceled.".to_owned())]);
         assert_eq!(ws.tab(b).unwrap().results[0].rows[0][0], Cell::Int(0));
         assert!(!active.cancel(), "a past control must not interrupt a later job");
+    }
+
+    #[test]
+    fn retry_table_listing_clears_the_error_even_when_the_database_is_empty() {
+        let mut cfg = ConnConfig::new(1, Driver::Sqlite);
+        cfg.path = ":memory:".into();
+        let mut ws = Workspace::open(cfg, &egui::Context::default(), 50);
+        wait(&mut ws, |w| !w.busy());
+        ws.tables_error = Some("Could not read schema".into());
+        ws.refresh_tables();
+        assert!(ws.tables_loading && ws.tables_error.is_none());
+        wait(&mut ws, |w| !w.busy());
+        assert!(ws.tables.is_empty() && !ws.tables_loading && ws.tables_error.is_none());
     }
 
     #[test]
