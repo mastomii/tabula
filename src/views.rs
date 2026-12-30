@@ -450,6 +450,7 @@ pub(crate) enum TableAct {
     Sort(usize, bool),
     Page(i64),
     PageSize(usize),
+    ToggleRowCount,
     AddRow,
     DeleteRow,
     Discard,
@@ -457,6 +458,17 @@ pub(crate) enum TableAct {
     Export,
     ExportAll,
     View(View),
+}
+
+fn count_option(ui: &mut egui::Ui, tab: &workspace::Tab, driver: Driver, acts: &mut Vec<TableAct>) {
+    if driver.filterable() {
+        ui.separator();
+        let mut enabled = tab.count_rows;
+        if ui.add_enabled(!tab.loading, egui::Checkbox::new(&mut enabled, "Count all rows")).changed() {
+            acts.push(TableAct::ToggleRowCount);
+            ui.close_menu();
+        }
+    }
 }
 
 fn export_options(ui: &mut egui::Ui, tab: &workspace::Tab, driver: Driver, acts: &mut Vec<TableAct>) {
@@ -718,6 +730,7 @@ pub(crate) fn table_view(
                                         ui.close_menu();
                                     }
                                 }
+                                count_option(ui, tab, driver, &mut acts);
                             });
                             ui.add(egui::Label::new(text).truncate()).on_hover_text(range);
                             return;
@@ -734,6 +747,7 @@ pub(crate) fn table_view(
                                     for s in PAGE_SIZES {
                                         hand(ui.selectable_value(&mut ps, s, format!("{} / page", s)));
                                     }
+                                    count_option(ui, tab, driver, &mut acts);
                                 })
                                 .response,
                         );
@@ -840,6 +854,7 @@ pub(crate) fn table_view(
             TableAct::Sort(c, extend) => ws.sort_by(id, c, extend),
             TableAct::Page(d) => ws.go_page(id, d),
             TableAct::PageSize(s) => ws.set_page_size(id, s),
+            TableAct::ToggleRowCount => ws.toggle_row_count(id),
             TableAct::AddRow => {
                 let tab = &mut ws.tabs[ti];
                 if let Some(p) = &tab.page {

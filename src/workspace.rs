@@ -90,6 +90,7 @@ pub struct Tab {
     pending_reference: Option<(String, Cell)>,
     pub page: Option<ResultSet>,
     pub total: Option<u64>,
+    pub count_rows: bool,
     pub offset: usize,
     pub page_size: usize,
     pub sort: Vec<(String, bool)>,
@@ -149,6 +150,7 @@ impl Tab {
             pending_reference: None,
             page: None,
             total: None,
+            count_rows: true,
             offset: 0,
             page_size: 0,
             sort: Vec::new(),
@@ -220,7 +222,7 @@ enum Target {
     Connect,
     Tables,
     Info(u64),
-    Page(u64, std::time::Instant),
+    Page { id: u64, started: std::time::Instant, retry: bool },
     Script(u64),
     More(u64, usize),
     Apply(u64),
@@ -401,7 +403,7 @@ impl Workspace {
         if i < self.tabs.len() && !self.tabs[i].write_in_flight() {
             let id = self.tabs[i].id;
             self.tabs.remove(i);
-            self.pending.retain(|_, t| !matches!(t, Target::Info(x) | Target::Page(x, _) | Target::Script(x) | Target::More(x, _) | Target::Apply(x) if *x == id));
+            self.pending.retain(|_, t| !matches!(t, Target::Info(x) | Target::Page { id: x, .. } | Target::Script(x) | Target::More(x, _) | Target::Apply(x) if *x == id));
             if self.active >= self.tabs.len() {
                 self.active = self.tabs.len().saturating_sub(1);
             } else if self.active > i {
@@ -432,12 +434,16 @@ impl Workspace {
     }
 
     fn load_page(&mut self, id: u64) {
+        self.request_page(id, false);
+    }
+
+    fn request_page(&mut self, id: u64, retry: bool) {
         let Some(tab) = self.tab_mut(id) else { return };
         let Some(q) = page_query(tab, tab.page_size) else { return };
         tab.loading = true;
         tab.error = None;
-        let keys = tab.page_keys();
-        self.submit(Job::Page(q, keys), Target::Page(id, std::time::Instant::now()));
+        let job = Job::Page { query: q, keys: tab.page_keys(), count_rows: tab.count_rows };
+        self.submit(job, Target::Page { id, started: std::time::Instant::now(), retry });
     }
 
     /// Build and apply the WHERE clause from the filter bar.
@@ -498,6 +504,12 @@ impl Workspace {
         let Some(tab) = self.navigation_tab(id) else { return };
         tab.offset = 0;
         tab.page_size = size;
+        self.load_page(id);
+    }
+
+    pub fn toggle_row_count(&mut self, id: u64) {
+        let Some(tab) = self.navigation_tab(id) else { return };
+        tab.count_rows = !tab.count_rows;
         self.load_page(id);
     }
 
@@ -649,7 +661,7 @@ impl Workspace {
                         tab.loading = false;
                     }
                 }
-                (Target::Page(id, started), Outcome::Page { mut rows, total }) => {
+                (Target::Page { id, started, retry }, Outcome::Page { mut rows, total }) => {
                     // Include queueing, fetching the count and delivery back to the UI.
                     rows.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
                     if let Some(tab) = self.tab_mut(id) {
@@ -663,6 +675,11 @@ impl Workspace {
                                 tab.offset = count.saturating_sub(1) as usize / tab.page_size * tab.page_size;
                                 self.load_page(id);
                                 continue;
+                            } else if !tab.count_rows {
+                                // Try the previous page once, then restart after a bulk deletion.
+                                tab.offset = if retry { 0 } else { tab.offset.saturating_sub(tab.page_size) };
+                                self.request_page(id, true);
+                                continue;
                             }
                         }
                         status = Some(format!("{} · {} rows · {:.1} ms", tab.title, rows.rows.len(), rows.elapsed_ms));
@@ -670,7 +687,7 @@ impl Workspace {
                         tab.total = total;
                     }
                 }
-                (Target::Page(id, _), Outcome::Failed(e)) => {
+                (Target::Page { id, .. }, Outcome::Failed(e)) => {
                     if let Some(tab) = self.tab_mut(id) {
                         tab.error = Some(e);
                         tab.loading = false;
@@ -1317,7 +1334,7 @@ mod flow_tests {
         ws.go_page(id, 1);
         // Simulate waiting behind an earlier query before the worker returns the page.
         for target in ws.pending.values_mut() {
-            if let Target::Page(_, started) = target {
+            if let Target::Page { started, .. } = target {
                 *started -= std::time::Duration::from_secs(1);
             }
         }
@@ -1378,6 +1395,56 @@ mod flow_tests {
         assert_eq!(tab.offset, 0);
         assert_eq!(tab.filters.len(), 1);
         assert!(!tab.filter_any && tab.applied_filter.is_none());
+    }
+
+    #[test]
+    fn optional_row_count_preserves_paging_and_edits() {
+        let mut cfg = ConnConfig::new(1, Driver::Sqlite);
+        cfg.path = ":memory:".into();
+        let mut ws = Workspace::open(cfg, &egui::Context::default(), 2);
+        ws.new_query("CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1), (2), (3), (4);");
+        let query = ws.active_tab().unwrap().id;
+        ws.run_script(query, ws.statements_to_run(query, true));
+        wait(&mut ws, |w| !w.busy());
+        let table = ws.tables.iter().find(|t| t.name == "t").unwrap().clone();
+        ws.open_table(&table, View::Data);
+        wait(&mut ws, |w| !w.busy());
+        let id = ws.active_tab().unwrap().id;
+        assert_eq!(ws.tab(id).unwrap().total, Some(4));
+        ws.toggle_row_count(id);
+        wait(&mut ws, |w| !w.busy());
+        let tab = ws.tab(id).unwrap();
+        assert_eq!(tab.total, None);
+        assert_eq!(tab.page.as_ref().unwrap().rows.len(), 2);
+        assert!(tab.page.as_ref().unwrap().sql.contains("LIMIT 3"));
+        ws.toggle_row_count(id);
+        wait(&mut ws, |w| !w.busy());
+        assert_eq!(ws.tab(id).unwrap().total, Some(4));
+        ws.toggle_row_count(id);
+        wait(&mut ws, |w| !w.busy());
+        ws.go_page(id, 1);
+        wait(&mut ws, |w| !w.busy());
+        let tab = ws.tab_mut(id).unwrap();
+        assert_eq!(tab.total, Some(4));
+        assert_eq!(tab.page.as_ref().unwrap().rows[0][0], Cell::Int(3));
+        tab.edits.deleted.extend([0, 1]);
+        ws.toggle_row_count(id);
+        assert!(!ws.busy() && !ws.tab(id).unwrap().count_rows);
+        ws.apply(id, ws.commit_statements(id).unwrap());
+        wait(&mut ws, |w| !w.busy());
+        let tab = ws.tab(id).unwrap();
+        assert_eq!(tab.offset, 0);
+        assert_eq!(tab.total, Some(2));
+
+        // A concurrent bulk deletion can invalidate thousands of pages.
+        ws.run_script(query, vec!["DELETE FROM t".into()]);
+        wait(&mut ws, |w| !w.busy());
+        ws.tab_mut(id).unwrap().offset = 100_000;
+        ws.load_page(id);
+        wait(&mut ws, |w| !w.busy());
+        let tab = ws.tab(id).unwrap();
+        assert_eq!(tab.offset, 0);
+        assert_eq!(tab.total, Some(0));
     }
 
     #[test]

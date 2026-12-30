@@ -1344,15 +1344,31 @@ impl Backend {
     }
 
     /// One page of a table and its total row count when known.
-    pub fn page(&mut self, q: &PageQuery, keys: &[(String, bool)]) -> Result<(ResultSet, Option<u64>), String> {
+    pub fn page(
+        &mut self,
+        mut q: PageQuery,
+        keys: &[(String, bool)],
+        count_rows: bool,
+    ) -> Result<(ResultSet, Option<u64>), String> {
         if self.driver.paging() == Paging::Native {
             let started = Instant::now();
-            let (mut rs, total) = self.engine.browse(q)?;
+            let (mut rs, total) = self.engine.browse(&q)?;
             rs.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
             return Ok((rs, total));
         }
-        let (select, count) = self.driver.page_sql_with_keys(q, keys);
-        let rows = self.run(&select)?;
+        let limit = q.limit;
+        if !count_rows {
+            q.limit += 1;
+        }
+        let (select, count) = self.driver.page_sql_with_keys(&q, keys);
+        let mut rows = self.run(&select)?;
+        if !count_rows {
+            // A full last page and a page with a successor differ by one probe row.
+            let total = (rows.rows.len() <= limit && (q.offset == 0 || !rows.rows.is_empty()))
+                .then_some((q.offset + rows.rows.len()) as u64);
+            rows.rows.truncate(limit);
+            return Ok((rows, total));
+        }
         let total = self.run(&count).ok().and_then(|c| c.cell(0, 0).and_then(|v| v.display().parse().ok()));
         Ok((rows, total))
     }
@@ -1549,7 +1565,7 @@ pub enum Job {
         table: String,
     },
     /// A page of table data plus its total row count.
-    Page(PageQuery, Vec<(String, bool)>),
+    Page { query: PageQuery, keys: Vec<(String, bool)>, count_rows: bool },
     Export(Box<crate::export::TableExport>),
     More(Arc<ResultSet>),
     /// Statements run one after another; stops at the first error.
@@ -1649,7 +1665,9 @@ fn handle(cfg: &ConnConfig, backend: &mut Option<Backend>, job: Job) -> Outcome 
         Job::Connect => Ok(Outcome::Connected { version: b.version.clone() }),
         Job::Tables => b.tables().map(Outcome::Tables),
         Job::Info { schema, table } => b.table_info(&schema, &table).map(Outcome::Info),
-        Job::Page(q, keys) => b.page(&q, &keys).map(|(rows, total)| Outcome::Page { rows, total }),
+        Job::Page { query, keys, count_rows } => {
+            b.page(query, &keys, count_rows).map(|(rows, total)| Outcome::Page { rows, total })
+        }
         Job::More(previous) => {
             let started = Instant::now();
             b.engine.more(&previous).map(|mut next| {
