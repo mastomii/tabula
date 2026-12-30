@@ -1195,6 +1195,8 @@ fn percent_decode(s: &str) -> String {
 
 #[derive(Clone, Debug, Default)]
 pub struct ResultSet {
+    /// The engine stopped fetching while a continuation token remained.
+    pub partial: bool,
     pub columns: Vec<String>,
     pub rows: Vec<Vec<Cell>>,
     /// Rows changed by a statement that returns no rows.
@@ -1204,6 +1206,13 @@ pub struct ResultSet {
 }
 
 impl ResultSet {
+    pub fn row_label(&self) -> String {
+        let n = self.rows.len();
+        let unit = if n == 1 { "row" } else { "rows" };
+        let suffix = if self.partial { " (partial)" } else { "" };
+        format!("{n} {unit}{suffix}")
+    }
+
     pub fn has_rows(&self) -> bool {
         !self.columns.is_empty()
     }

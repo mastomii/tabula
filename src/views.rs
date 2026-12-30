@@ -911,7 +911,8 @@ pub(crate) fn query_view(
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if let Some(rs) = tab.results.get(tab.shown) {
-                        if soft_button(ui, pal, "Export CSV").clicked() {
+                        let label = if rs.partial { "Export partial CSV" } else { "Export CSV" };
+                        if soft_button(ui, pal, label).clicked() {
                             cmds.push(Cmd::Export(
                                 rs.clone(),
                                 format!("{}-result", tab.title.replace(' ', "-").to_lowercase()),
@@ -1016,9 +1017,7 @@ pub(crate) fn query_view(
                                 egui::ScrollArea::horizontal().id_salt(key).auto_shrink([false, true]).show(ui, |ui| {
                                     ui.spacing_mut().item_spacing.x = 4.0;
                                     for (i, rs) in tab.results.iter().enumerate() {
-                                        let n = rs.rows.len();
-                                        let unit = if n == 1 { "row" } else { "rows" };
-                                        let label = format!("▦ Result {} · {n} {unit}", i + 1);
+                                        let label = format!("▦ Result {} · {}", i + 1, rs.row_label());
                                         let active = !tab.show_messages && tab.shown == i;
                                         let response = hand(ui.selectable_label(active, label));
                                         if response.clicked() && !active {

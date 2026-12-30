@@ -525,7 +525,7 @@ impl Workspace {
                             if rs.has_rows() {
                                 tab.messages.push((
                                     true,
-                                    format!("{} — {} rows · {:.1} ms", head, rs.rows.len(), rs.elapsed_ms),
+                                    format!("{} — {} · {:.1} ms", head, rs.row_label(), rs.elapsed_ms),
                                 ));
                             } else {
                                 if !driver.reads_only(&rs.sql) {
@@ -741,6 +741,15 @@ mod tests {
             rows: vec![vec![Cell::Int(1), Cell::Text("a".into())], vec![Cell::Int(2), Cell::Text("b".into())]],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn result_counts_identify_partial_data() {
+        let mut rs = page();
+        assert_eq!(rs.row_label(), "2 rows");
+        rs.rows.pop();
+        rs.partial = true;
+        assert_eq!(rs.row_label(), "1 row (partial)");
     }
 
     #[test]

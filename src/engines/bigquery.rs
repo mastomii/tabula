@@ -226,7 +226,10 @@ impl Engine for BigQuery {
             }
             match page["pageToken"].as_str() {
                 Some(t) if rs.rows.len() < MAX_ROWS => page = self.get(&self.results_path(&job, Some(t)))?,
-                _ => return Ok(rs),
+                token => {
+                    rs.partial = token.is_some();
+                    return Ok(rs);
+                }
             }
         }
     }

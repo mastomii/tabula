@@ -281,7 +281,9 @@ impl Engine for DynamoDb {
         if items.is_empty() && first_keyword(query) != "SELECT" {
             return Ok(ResultSet { affected: Some(1), ..Default::default() });
         }
-        Ok(items_to_rows(&items, &[]))
+        let mut result = items_to_rows(&items, &[]);
+        result.partial = token.is_some();
+        Ok(result)
     }
 
     fn tables(&mut self) -> Result<Vec<TableRef>, String> {
