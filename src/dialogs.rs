@@ -487,6 +487,29 @@ fn changing_database_requires_clean_tabs_and_starts_a_fresh_workspace() {
     assert!(ws.tabs.is_empty());
 }
 
+#[test]
+fn finder_ranks_before_limiting_and_limits_tabs_to_the_current_workspace() {
+    let mut app = App::default();
+    assert!(app.finder_items("new SQL query").is_empty());
+    let mut cfg = ConnConfig::new(1, Driver::Sqlite);
+    cfg.path = ":memory:".into();
+    let mut ws = Workspace::open(cfg, &egui::Context::default(), 300);
+    ws.new_query("");
+    ws.tabs[0].title = "Totals".into();
+    for i in 0..100 {
+        ws.tables.push(TableRef { schema: "main".into(), name: format!("orders_{i}"), kind: RelKind::Table });
+    }
+    ws.tables.push(TableRef { schema: "main".into(), name: "orders".into(), kind: RelKind::Table });
+    app.workspaces.push(ws);
+    assert!(app.finder_items("totals").is_empty());
+    app.current = Some(0);
+    assert!(matches!(app.finder_items("totals")[0].0, FinderItem::Tab(0)));
+    assert_eq!(app.finder_items(" ORDERS ")[0].1, "orders");
+    let all = app.finder_items("");
+    assert_eq!(all.len(), 60);
+    assert!(all.iter().any(|(item, _, _)| matches!(item, FinderItem::Action("New SQL query"))));
+}
+
 impl App {
     pub(crate) fn dialogs(&mut self, ctx: &egui::Context, pal: &Palette) {
         let Some(mut dialog) = self.dialog.take() else { return };
@@ -856,37 +879,76 @@ impl App {
         keep
     }
 
-    pub(crate) fn finder_ui(&mut self, ctx: &egui::Context, pal: &Palette) {
-        let Some(mut f) = self.finder.take() else { return };
-        let mut items: Vec<(FinderItem, String, String)> = Vec::new();
-        let q = f.query.trim().to_lowercase();
-        let matches = |s: &str| q.is_empty() || s.to_lowercase().contains(&q);
+    fn finder_items(&self, query: &str) -> Vec<(FinderItem, String, String)> {
+        const LIMIT: usize = 60;
+        let q = query.trim().to_lowercase();
+        let rank = |s: &str| {
+            if q.is_empty() {
+                return Some(0);
+            }
+            let name = s.to_lowercase();
+            name.find(&q).map(|pos| match pos {
+                0 if name == q => 0,
+                0 => 1,
+                _ => 2,
+            })
+        };
+        // Reserve matching actions even if hundreds of table names match.
+        let mut groups = [Vec::new(), Vec::new(), Vec::new()];
+        for a in ["New connection", "Open SQLite file", "New SQL query", "Settings"] {
+            if a == "New SQL query" && self.ws().is_none() {
+                continue;
+            }
+            if let Some(score) = rank(a) {
+                groups[score].push((FinderItem::Action(a), a.to_string(), "action".into()));
+            }
+        }
+        let mut room = LIMIT - groups.iter().map(Vec::len).sum::<usize>();
+        // Bound allocations per rank, but keep looking for exact matches after the first page.
+        let mut add = |name: &str, details: &dyn Fn() -> (FinderItem, String)| {
+            if let Some(i) = rank(name).filter(|&i| groups[i].len() < LIMIT) {
+                let (item, sub) = details();
+                groups[i].push((item, name.to_string(), sub));
+            }
+        };
         if let Some(ws) = self.ws() {
-            for t in &ws.tables {
-                if matches(&t.name) {
-                    let kind = if t.kind == RelKind::View { "view" } else { "table" };
-                    items.push((FinderItem::Table(t.clone()), t.name.clone(), format!("{} · {}", kind, t.schema)));
-                }
+            for (index, tab) in ws.tabs.iter().enumerate() {
+                add(&tab.title, &|| {
+                    let sub = tab.table().map_or_else(|| "open tab".into(), |(s, _, _)| format!("open tab · {}", s));
+                    (FinderItem::Tab(index), sub)
+                });
             }
         }
         for c in &self.saved.connections {
-            if matches(&c.name) {
-                items.push((
-                    FinderItem::Connection(c.id),
-                    c.name.clone(),
-                    format!("connection · {}", c.driver.short()),
-                ));
+            add(&c.name, &|| (FinderItem::Connection(c.id), format!("connection · {}", c.driver.short())));
+        }
+        if let Some(ws) = self.ws() {
+            for t in &ws.tables {
+                add(&t.name, &|| {
+                    let kind = if t.kind == RelKind::View { "view" } else { "table" };
+                    (FinderItem::Table(t.clone()), format!("{} · {}", kind, t.schema))
+                });
             }
         }
-        for a in ["New connection", "Open SQLite file", "New SQL query", "Settings"] {
-            if matches(a) {
-                items.push((FinderItem::Action(a), a.to_string(), "action".into()));
-            }
-        }
-        items.truncate(60);
-        if f.sel >= items.len() {
-            f.sel = items.len().saturating_sub(1);
-        }
+        groups
+            .into_iter()
+            .flatten()
+            .filter(|(item, _, _)| {
+                if matches!(item, FinderItem::Action(_)) {
+                    return true;
+                }
+                if room == 0 {
+                    return false;
+                }
+                room -= 1;
+                true
+            })
+            .collect()
+    }
+
+    pub(crate) fn finder_ui(&mut self, ctx: &egui::Context, pal: &Palette) {
+        let Some(mut f) = self.finder.take() else { return };
+        let mut items = Vec::new();
         let (down, up, enter, esc) = ctx.input_mut(|i| {
             (
                 i.consume_key(Modifiers::NONE, Key::ArrowDown),
@@ -895,13 +957,7 @@ impl App {
                 i.consume_key(Modifiers::NONE, Key::Escape),
             )
         });
-        if down && f.sel + 1 < items.len() {
-            f.sel += 1;
-        }
-        if up && f.sel > 0 {
-            f.sel -= 1;
-        }
-        let mut chosen: Option<usize> = if enter && !items.is_empty() { Some(f.sel) } else { None };
+        let mut chosen = None;
         let mut close = esc;
 
         egui::Area::new(egui::Id::new("finder-backdrop")).order(egui::Order::Middle).fixed_pos(egui::Pos2::ZERO).show(
@@ -938,7 +994,7 @@ impl App {
                         ui.set_width(560.0);
                         let r = ui.add(
                             field(&mut f.query)
-                                .hint_text("Jump to a table, connection or action…")
+                                .hint_text("Find a tab, table, connection or action…")
                                 .desired_width(f32::INFINITY)
                                 .font(egui::FontId::proportional(15.0))
                                 .margin(egui::vec2(10.0, 8.0)),
@@ -950,10 +1006,28 @@ impl App {
                         if r.changed() {
                             f.sel = 0;
                         }
+                        items = self.finder_items(&f.query);
+                        f.sel = f.sel.min(items.len().saturating_sub(1));
+                        if down && f.sel + 1 < items.len() {
+                            f.sel += 1;
+                        }
+                        if up && f.sel > 0 {
+                            f.sel -= 1;
+                        }
+                        if enter && !items.is_empty() {
+                            chosen = Some(f.sel);
+                        }
                         ui.add_space(6.0);
                         egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                             if items.is_empty() {
-                                ui.label(RichText::new("No matches").color(pal.faint));
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("No matches").color(pal.dim));
+                                    if soft_button(ui, pal, "Clear search").clicked() {
+                                        f.query.clear();
+                                        f.sel = 0;
+                                        f.focus = true;
+                                    }
+                                });
                             }
                             for (i, (_, name, sub)) in items.iter().enumerate() {
                                 let (rect, resp) = ui
@@ -966,7 +1040,7 @@ impl App {
                                         if i == f.sel { pal.selection } else { pal.hover },
                                     );
                                 }
-                                if i == f.sel && (down || up) {
+                                if i == f.sel && (down || up || r.changed()) {
                                     ui.scroll_to_rect(rect, None);
                                 }
                                 ui.painter().text(
@@ -995,6 +1069,11 @@ impl App {
             close = true;
             if let Some((item, _, _)) = items.into_iter().nth(i) {
                 match item {
+                    FinderItem::Tab(index) => {
+                        if let Some(ws) = self.ws_mut() {
+                            ws.active = index;
+                        }
+                    }
                     FinderItem::Table(t) => {
                         if let Some(ws) = self.ws_mut() {
                             ws.open_table(&t, View::Data);

@@ -163,6 +163,7 @@ struct Finder {
 }
 
 enum FinderItem {
+    Tab(usize),
     Table(TableRef),
     Connection(u64),
     Action(&'static str),
