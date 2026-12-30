@@ -452,7 +452,7 @@ fn update_connection(ws: &mut Workspace, cfg: &ConnConfig, ctx: &egui::Context) 
         if tab.running || tab.loading {
             return Err(format!("Wait for {} to finish before changing the connection.", tab.title));
         }
-        if !tab.edits.is_empty() || tab.grid.editing.is_some() {
+        if tab.has_edits() {
             return Err(format!("Commit or discard the changes in {} first.", tab.title));
         }
         if !tab.sql.trim().is_empty() {
@@ -577,7 +577,9 @@ impl App {
                 });
                 if delete {
                     keep = false;
-                    self.disconnect(id);
+                    if !self.disconnect(id) {
+                        return;
+                    }
                     self.saved.connections.retain(|c| c.id != id);
                     self.persist();
                     self.status = format!("Deleted {}", name);

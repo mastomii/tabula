@@ -142,6 +142,12 @@ impl Tab {
         self.grid.editing.is_some() || !self.edits.is_empty()
     }
 
+    /// A grid commit keeps its edits until the worker replies. An ordinary
+    /// page read can be abandoned, but a script or a commit may still write.
+    pub fn write_in_flight(&self) -> bool {
+        self.running || (self.loading && self.has_edits())
+    }
+
     pub fn table(&self) -> Option<(&str, &str, RelKind)> {
         match &self.kind {
             TabKind::Table { schema, name, rel } => Some((schema, name, *rel)),
@@ -295,7 +301,7 @@ impl Workspace {
     }
 
     pub fn close_tab(&mut self, i: usize) {
-        if i < self.tabs.len() {
+        if i < self.tabs.len() && !self.tabs[i].write_in_flight() {
             let id = self.tabs[i].id;
             self.tabs.remove(i);
             self.pending.retain(|_, t| !matches!(t, Target::Info(x) | Target::Page(x) | Target::Script(x) | Target::Apply(x) if *x == id));

@@ -183,6 +183,7 @@ enum Cmd {
     ToggleSidebar,
 }
 
+#[cfg_attr(test, derive(Default))]
 struct App {
     saved: Saved,
     workspaces: Vec<Workspace>,
@@ -273,8 +274,30 @@ impl App {
         self.current = Some(self.workspaces.len() - 1);
     }
 
-    fn disconnect(&mut self, id: u64) {
+    /// Show the tab that needs attention, including on background connections.
+    fn can_close_workspace(&mut self, i: usize) -> bool {
+        let ws = &mut self.workspaces[i];
+        let Some(index) = ws.tabs.iter().position(|t| t.write_in_flight() || t.has_edits()) else { return true };
+        if self.dialog.is_none() {
+            self.current = Some(i);
+            ws.active = index;
+            self.finder = None;
+            let tab = &ws.tabs[index];
+            let message = if tab.write_in_flight() {
+                "Wait for the current operation to finish before closing."
+            } else {
+                "Commit or discard your changes before closing."
+            };
+            self.dialog = Some(Dialog::Message(format!("{} · {}", ws.cfg.name, tab.title), message.into()));
+        }
+        false
+    }
+
+    fn disconnect(&mut self, id: u64) -> bool {
         if let Some(i) = self.ws_index(id) {
+            if !self.can_close_workspace(i) {
+                return false;
+            }
             let name = self.workspaces[i].cfg.name.clone();
             self.workspaces.remove(i);
             self.current = match self.current {
@@ -290,6 +313,7 @@ impl App {
             };
             self.status = format!("Disconnected from {}", name);
         }
+        true
     }
 
     fn open_sample(&mut self, ctx: &egui::Context) {
@@ -421,7 +445,12 @@ impl App {
     fn close_tab(&mut self, i: usize) {
         let Some(ws) = self.ws_mut() else { return };
         let Some(tab) = ws.tabs.get(i) else { return };
-        if !tab.edits.is_empty() {
+        if tab.write_in_flight() {
+            self.dialog = Some(Dialog::Message(
+                tab.title.clone(),
+                "Wait for the current operation to finish before closing.".into(),
+            ));
+        } else if tab.has_edits() {
             let (conn, tab) = (ws.cfg.id, tab.id);
             self.dialog = Some(Dialog::DiscardTab { conn, tab });
         } else {
@@ -460,7 +489,9 @@ impl App {
                 Cmd::OpenSample => self.open_sample(ctx),
                 Cmd::OpenFile => self.open_file(ctx),
                 Cmd::Connect(id) => self.connect(ctx, id),
-                Cmd::Disconnect(id) => self.disconnect(id),
+                Cmd::Disconnect(id) => {
+                    self.disconnect(id);
+                }
                 Cmd::DeleteConnection(id) => self.dialog = Some(Dialog::DeleteConnection(id)),
                 Cmd::DuplicateConnection(id) => {
                     if let Some(c) = self.saved.connections.iter().find(|c| c.id == id).cloned() {
@@ -736,6 +767,13 @@ impl eframe::App for App {
         self.run_cmds(ctx, cmds);
         self.dialogs(ctx, &pal);
         self.finder_ui(ctx, &pal);
+        if self.shot.is_none()
+            && ctx.input(|i| i.viewport().close_requested())
+            && (0..self.workspaces.len()).any(|i| !self.can_close_workspace(i))
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.request_repaint();
+        }
         if std::mem::take(&mut self.lock_requested) {
             self.lock_now();
         }
@@ -752,6 +790,45 @@ impl eframe::App for App {
             let _ = store::save(&self.saved);
         }
     }
+}
+
+#[test]
+fn closing_checks_background_edits_and_in_flight_writes() {
+    let mut app = App::default();
+    let mut cfg = ConnConfig::new(1, Driver::Sqlite);
+    cfg.path = ":memory:".into();
+    let mut ws = Workspace::open(cfg, &egui::Context::default(), 300);
+    ws.open_table(&TableRef { schema: "main".into(), name: "t".into(), kind: RelKind::Table }, View::Data);
+    ws.tabs[0].loading = false;
+    ws.tabs[0].grid.editing = Some(Default::default());
+    ws.new_query("");
+    app.workspaces.push(ws);
+
+    // Exit and disconnect must find a live editor outside the visible tab.
+    assert!(!app.can_close_workspace(0));
+    assert_eq!(app.current, Some(0));
+    assert_eq!(app.workspaces[0].active, 0);
+    app.close_tab(0);
+    assert!(matches!(app.dialog, Some(Dialog::DiscardTab { .. })));
+    assert!(app.workspaces[0].tabs[0].grid.editing.is_some());
+
+    let tab = &mut app.workspaces[0].tabs[0];
+    tab.grid.editing = None;
+    tab.edits.deleted.insert(0);
+    tab.loading = true;
+    app.close_tab(0);
+    assert!(matches!(app.dialog, Some(Dialog::Message(..))));
+    assert!(!app.disconnect(1));
+    assert_eq!(app.workspaces[0].tabs.len(), 2);
+
+    app.workspaces[0].tabs[0].edits.clear();
+    app.workspaces[0].tabs[1].running = true;
+    app.close_tab(1);
+    assert!(!app.disconnect(1));
+    assert_eq!(app.workspaces[0].tabs.len(), 2);
+    app.workspaces[0].tabs[1].running = false;
+    assert!(app.disconnect(1), "A plain page read must not block closing");
+    assert!(app.workspaces.is_empty());
 }
 
 // --- chrome -----------------------------------------------------------------------------
