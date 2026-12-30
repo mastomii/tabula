@@ -495,6 +495,7 @@ impl App {
             keep = false;
         }
         match &mut dialog {
+            Dialog::Recovered(drafts) => keep = self.review_drafts(ctx, pal, drafts),
             Dialog::Connection(d) => keep &= self.connection_dialog(ctx, pal, d),
             // Escape never closes a recovery key that has not been confirmed as saved.
             Dialog::Settings(st) => keep = (keep || st.revealing()) && self.settings_dialog(ctx, pal, st),

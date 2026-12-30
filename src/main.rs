@@ -3,6 +3,7 @@
 
 mod db;
 mod dialogs;
+mod drafts;
 mod driver;
 mod editor;
 mod engines;
@@ -140,6 +141,7 @@ struct Confirm {
 }
 
 enum Dialog {
+    Recovered(Vec<drafts::Draft>),
     Connection(ConnDraft),
     Settings(SettingsUi),
     /// A new recovery key, after the master password was reset with the old one.
@@ -198,6 +200,8 @@ struct App {
     title: String,
     /// The lock screen, shown while the master password has not been entered.
     lock_ui: LockUi,
+    /// In-memory only. Closed sessions are never retained through a lock.
+    sealed_work: Option<Result<lock::Sealed, String>>,
     /// Input time of the last activity, for the automatic lock.
     last_active: f64,
     /// "Lock now" was chosen in a dialog; done once the dialogs are drawn.
@@ -232,6 +236,7 @@ impl App {
             style_key: None,
             title: String::new(),
             lock_ui: LockUi::default(),
+            sealed_work: None,
             last_active: 0.0,
             lock_requested: false,
         }
@@ -743,6 +748,11 @@ impl eframe::App for App {
             self.open_path(ctx, &path);
         }
         self.auto_lock(ctx);
+        if self.saved.locked() {
+            ctx.request_repaint();
+            return;
+        }
+        self.offer_drafts();
 
         for ws in &mut self.workspaces {
             if let Some(st) = ws.poll() {
@@ -775,7 +785,7 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
         if std::mem::take(&mut self.lock_requested) {
-            self.lock_now();
+            self.lock_now(ctx);
         }
         resize_edges(ctx);
     }

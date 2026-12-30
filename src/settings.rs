@@ -415,15 +415,27 @@ impl App {
     }
 
     /// Seal the connections, close everything that used them, and show the lock screen.
-    pub(crate) fn lock_now(&mut self) {
+    pub(crate) fn lock_now(&mut self, ctx: &egui::Context) {
+        let Some(vault) = store::master(&self.saved) else { return };
+        let work = self.seal_drafts(vault).transpose();
         match store::lock_now(&mut self.saved) {
             Ok(()) => {
+                // Drop editor undo stacks and syntax highlighting caches with the sessions.
+                ctx.memory_mut(|m| {
+                    m.data.clear();
+                    m.caches = Default::default();
+                    m.close_popup();
+                });
+                if work.is_some() {
+                    self.sealed_work = work;
+                }
                 self.workspaces.clear();
                 self.current = None;
                 self.dialog = None;
                 self.finder = None;
                 self.lock_ui = LockUi::default();
                 self.status = "Locked".into();
+                ctx.request_repaint();
             }
             Err(e) => self.status = format!("Could not lock: {}", e),
         }
@@ -448,7 +460,7 @@ impl App {
         let limit = f64::from(self.saved.settings.auto_lock) * 60.0;
         let idle = now - self.last_active;
         if idle >= limit {
-            self.lock_now();
+            self.lock_now(ctx);
         } else {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(limit - idle + 0.5));
         }
@@ -667,6 +679,7 @@ impl App {
         if start_over {
             match store::reset(&mut self.saved) {
                 Ok(()) => {
+                    self.sealed_work = None;
                     self.lock_ui = LockUi::default();
                     self.status = format!(
                         "Started over. The encrypted connections were kept as {}",
