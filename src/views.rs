@@ -524,12 +524,15 @@ pub(crate) fn table_view(
                             })
                             .response,
                     );
+                    if !tab.filter.op.available_for(tab.filter.column) {
+                        tab.filter.op = FilterOp::Contains;
+                    }
                     hand(
                         egui::ComboBox::from_id_salt(("fop", id))
                             .selected_text(tab.filter.op.label())
                             .width(100.0)
                             .show_ui(ui, |ui| {
-                                for op in FilterOp::ALL {
+                                for op in FilterOp::ALL.into_iter().filter(|op| op.available_for(tab.filter.column)) {
                                     hand(ui.selectable_value(&mut tab.filter.op, op, op.label()));
                                 }
                             })

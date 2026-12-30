@@ -56,6 +56,10 @@ impl FilterOp {
             FilterOp::NotNull => "IS NOT NULL",
         }
     }
+    pub fn available_for(self, column: usize) -> bool {
+        column != 0 || !matches!(self, Self::Greater | Self::Less)
+    }
+
     pub fn needs_value(self) -> bool {
         !matches!(self, FilterOp::IsNull | FilterOp::NotNull)
     }
@@ -637,7 +641,7 @@ pub fn filter_sql(driver: Driver, cols: &[String], f: &Filter) -> Option<String>
         }
     };
     if f.column == 0 {
-        if cols.is_empty() {
+        if cols.is_empty() || !f.op.available_for(f.column) {
             return None;
         }
         // "Any column": text comparisons only, joined with OR.
@@ -768,6 +772,12 @@ mod tests {
     #[test]
     fn filters() {
         let cols = vec!["id".to_string(), "name".to_string()];
+        for op in [FilterOp::Greater, FilterOp::Less] {
+            let mut f = Filter { column: 0, op, value: "10".into(), applied: None };
+            assert!(filter_sql(Driver::Sqlite, &cols, &f).is_none());
+            f.column = 1;
+            assert!(filter_sql(Driver::Sqlite, &cols, &f).unwrap().contains(op.label()));
+        }
         let f = Filter { column: 2, op: FilterOp::Equals, value: "x'y".into(), applied: None };
         assert_eq!(filter_sql(Driver::Postgres, &cols, &f).unwrap(), "\"name\" = 'x''y'");
         let f = Filter { column: 0, op: FilterOp::Contains, value: "ab".into(), applied: None };
