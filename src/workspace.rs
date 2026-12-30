@@ -71,12 +71,11 @@ pub struct Filter {
     pub column: usize,
     pub op: FilterOp,
     pub value: String,
-    pub applied: Option<String>,
 }
 
 impl Default for Filter {
     fn default() -> Self {
-        Filter { column: 0, op: FilterOp::Contains, value: String::new(), applied: None }
+        Filter { column: 0, op: FilterOp::Contains, value: String::new() }
     }
 }
 
@@ -92,7 +91,10 @@ pub struct Tab {
     pub offset: usize,
     pub page_size: usize,
     pub sort: Option<(String, bool)>,
-    pub filter: Filter,
+    pub filters: Vec<Filter>,
+    pub filter_any: bool,
+    /// Paging and export use the last applied clause, independent of edits to the filter bar.
+    pub applied_filter: Option<String>,
     pub edits: Edits,
     pub grid: GridState,
     pub loading: bool,
@@ -124,7 +126,9 @@ impl Tab {
             offset: 0,
             page_size: 0,
             sort: None,
-            filter: Filter::default(),
+            filters: vec![Filter::default()],
+            filter_any: false,
+            applied_filter: None,
             edits: Edits::default(),
             grid: GridState::default(),
             loading: false,
@@ -372,14 +376,21 @@ impl Workspace {
         let driver = self.driver();
         let Some(tab) = self.navigation_tab(id) else { return };
         let cols = table_columns(tab);
-        tab.filter.applied = filter_sql(driver, &cols, &tab.filter);
+        let clauses: Option<Vec<_>> = tab.filters.iter().map(|f| filter_sql(driver, &cols, f)).collect();
+        // Never broaden a compound filter by dropping an incomplete condition.
+        if clauses.is_none() && tab.filters.len() > 1 {
+            return;
+        }
+        tab.applied_filter = clauses.map(|parts| parts.join(if tab.filter_any { " OR " } else { " AND " }));
         tab.offset = 0;
         self.load_page(id);
     }
 
     pub fn clear_filter(&mut self, id: u64) {
         let Some(tab) = self.navigation_tab(id) else { return };
-        tab.filter = Filter::default();
+        tab.filters = vec![Filter::default()];
+        tab.filter_any = false;
+        tab.applied_filter = None;
         tab.offset = 0;
         self.load_page(id);
     }
@@ -669,7 +680,7 @@ pub fn page_query(tab: &Tab, page_size: usize) -> Option<PageQuery> {
     Some(PageQuery {
         schema: schema.to_string(),
         table: name.to_string(),
-        filter: tab.filter.applied.clone(),
+        filter: tab.applied_filter.clone(),
         order: tab.sort.clone(),
         limit: page_size,
         offset: tab.offset,
@@ -839,21 +850,21 @@ mod tests {
     fn filters() {
         let cols = vec!["id".to_string(), "name".to_string()];
         for op in [FilterOp::Greater, FilterOp::Less] {
-            let mut f = Filter { column: 0, op, value: "10".into(), applied: None };
+            let mut f = Filter { column: 0, op, value: "10".into() };
             assert!(filter_sql(Driver::Sqlite, &cols, &f).is_none());
             f.column = 1;
             assert!(filter_sql(Driver::Sqlite, &cols, &f).unwrap().contains(op.label()));
         }
-        let f = Filter { column: 2, op: FilterOp::Equals, value: "x'y".into(), applied: None };
+        let f = Filter { column: 2, op: FilterOp::Equals, value: "x'y".into() };
         assert_eq!(filter_sql(Driver::Postgres, &cols, &f).unwrap(), "\"name\" = 'x''y'");
-        let f = Filter { column: 0, op: FilterOp::Contains, value: "ab".into(), applied: None };
+        let f = Filter { column: 0, op: FilterOp::Contains, value: "ab".into() };
         assert_eq!(
             filter_sql(Driver::MySql, &cols, &f).unwrap(),
             "(LOWER(CAST(`id` AS CHAR)) LIKE LOWER('%ab%') OR LOWER(CAST(`name` AS CHAR)) LIKE LOWER('%ab%'))"
         );
-        let f = Filter { column: 1, op: FilterOp::IsNull, value: String::new(), applied: None };
+        let f = Filter { column: 1, op: FilterOp::IsNull, value: String::new() };
         assert_eq!(filter_sql(Driver::Sqlite, &cols, &f).unwrap(), "\"id\" IS NULL");
-        let f = Filter { column: 1, op: FilterOp::Equals, value: " ".into(), applied: None };
+        let f = Filter { column: 1, op: FilterOp::Equals, value: " ".into() };
         assert!(filter_sql(Driver::Sqlite, &cols, &f).is_none());
     }
 
@@ -976,6 +987,53 @@ mod flow_tests {
     }
 
     #[test]
+    fn compound_filters_keep_the_applied_clause_for_page_and_export() {
+        let mut cfg = ConnConfig::new(1, Driver::Sqlite);
+        cfg.path = ":memory:".into();
+        let mut ws = Workspace::open(cfg, &egui::Context::default(), 1);
+        ws.new_query("CREATE TABLE t(id INTEGER PRIMARY KEY, role TEXT);
+                      INSERT INTO t VALUES (1, 'editor'), (2, 'viewer'), (3, 'editor'), (4, NULL);");
+        let query = ws.active_tab().unwrap().id;
+        ws.run_script(query, ws.statements_to_run(query, true));
+        wait(&mut ws, |w| !w.busy());
+        let table = ws.tables.iter().find(|t| t.name == "t").unwrap().clone();
+        ws.open_table(&table, View::Data);
+        wait(&mut ws, |w| !w.busy());
+        let id = ws.active_tab().unwrap().id;
+        let tab = ws.tab_mut(id).unwrap();
+        tab.filters = vec![
+            Filter { column: 1, op: FilterOp::Greater, value: "2".into() },
+            Filter { column: 2, op: FilterOp::Equals, value: "editor".into() },
+        ];
+        ws.apply_filter(id);
+        wait(&mut ws, |w| !w.busy());
+        let tab = ws.tab_mut(id).unwrap();
+        assert_eq!(tab.total, Some(1));
+        assert_eq!(tab.page.as_ref().unwrap().rows[0][0], Cell::Int(3));
+        tab.filter_any = true;
+        ws.apply_filter(id);
+        wait(&mut ws, |w| !w.busy());
+        assert_eq!(ws.tab(id).unwrap().total, Some(3));
+        let sql = page_query(ws.tab(id).unwrap(), 1000).unwrap().filter.unwrap();
+        assert!(sql.contains(" OR "));
+        ws.tab_mut(id).unwrap().filters[1].value.clear();
+        ws.apply_filter(id);
+        assert!(!ws.busy());
+        ws.go_page(id, 1);
+        wait(&mut ws, |w| !w.busy());
+        let tab = ws.tab(id).unwrap();
+        assert_eq!(tab.page.as_ref().unwrap().rows[0][0], Cell::Int(3));
+        assert_eq!(page_query(tab, 1000).unwrap().filter, Some(sql));
+        ws.clear_filter(id);
+        wait(&mut ws, |w| !w.busy());
+        let tab = ws.tab(id).unwrap();
+        assert_eq!(tab.total, Some(4));
+        assert_eq!(tab.offset, 0);
+        assert_eq!(tab.filters.len(), 1);
+        assert!(!tab.filter_any && tab.applied_filter.is_none());
+    }
+
+    #[test]
     fn navigation_preserves_active_and_pending_edits() {
         let mut cfg = ConnConfig::new(1, Driver::Sqlite);
         cfg.path = ":memory:".into();
@@ -1001,7 +1059,8 @@ mod flow_tests {
         assert!(tab.navigation_blocked);
         assert_eq!(tab.grid.editing.as_ref().unwrap().text, "22");
         crate::grid::finish_edit(&mut tab.grid, &mut tab.edits, tab.page.as_ref().unwrap());
-        tab.filter.value = "1".into();
+        tab.filters[0].value = "1".into();
+        tab.filters.push(Filter { column: 1, op: FilterOp::NotNull, ..Default::default() });
         ws.reload(id);
         ws.apply_filter(id);
         ws.clear_filter(id);
@@ -1012,8 +1071,9 @@ mod flow_tests {
         assert_eq!(ws.tab(id).unwrap().page_size, 1);
         let tab = ws.tab_mut(id).unwrap();
         assert_eq!(tab.offset, 1);
-        assert_eq!(tab.filter.value, "1");
-        assert!(tab.filter.applied.is_none());
+        assert_eq!(tab.filters[0].value, "1");
+        assert_eq!(tab.filters.len(), 2);
+        assert!(tab.applied_filter.is_none());
         assert_eq!(tab.sort, Some(("id".into(), true)));
         assert_eq!(tab.edits.changed[&(0, 0)], Cell::Text("22".into()));
 
@@ -1111,9 +1171,9 @@ mod flow_tests {
         // Filter + paging.
         {
             let tab = ws.tabs.iter_mut().find(|t| t.id == id).unwrap();
-            tab.filter.column = 4; // role
-            tab.filter.op = FilterOp::Equals;
-            tab.filter.value = "viewer".into();
+            tab.filters[0].column = 4; // role
+            tab.filters[0].op = FilterOp::Equals;
+            tab.filters[0].value = "viewer".into();
         }
         ws.apply_filter(id);
         wait(&mut ws, |w| w.tab(id).map(|t| !t.loading).unwrap_or(false));

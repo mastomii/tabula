@@ -466,13 +466,84 @@ fn export_options(ui: &mut egui::Ui, tab: &workspace::Tab, driver: Driver, acts:
             ui.close_menu();
         }
         if driver.filterable() && tab.info.as_ref().is_some_and(|info| info.columns.iter().any(|c| c.pk)) {
-            let label = if tab.filter.applied.is_some() { "Export all filtered rows as CSV" } else { "Export all rows as CSV" };
+            let label = if tab.applied_filter.is_some() { "Export all filtered rows as CSV" } else { "Export all rows as CSV" };
             if ui.button(label).clicked() {
                 acts.push(TableAct::ExportAll);
                 ui.close_menu();
             }
         }
     }).response.on_disabled_hover_text("Finish loading or resolve pending changes first");
+}
+
+fn filter_fields(ui: &mut egui::Ui, f: &mut workspace::Filter, cols: &[String]) -> bool {
+    let label = if f.column == 0 { "Any column" } else { cols.get(f.column - 1).map_or("Select column", String::as_str) };
+    hand(egui::ComboBox::from_id_salt("fcol").selected_text(label).width(140.0).truncate().show_ui(ui, |ui| {
+        hand(ui.selectable_value(&mut f.column, 0, "Any column"));
+        for (i, c) in cols.iter().enumerate() {
+            hand(ui.selectable_value(&mut f.column, i + 1, c));
+        }
+    }).response);
+    if !f.op.available_for(f.column) {
+        f.op = FilterOp::Contains;
+    }
+    hand(egui::ComboBox::from_id_salt("fop").selected_text(f.op.label()).width(100.0).show_ui(ui, |ui| {
+        for op in FilterOp::ALL.into_iter().filter(|op| op.available_for(f.column)) {
+            hand(ui.selectable_value(&mut f.op, op, op.label()));
+        }
+    }).response);
+    if !f.op.needs_value() {
+        return false;
+    }
+    let width = (ui.available_width() - 70.0).clamp(90.0, 220.0);
+    let hint = if width >= 200.0 { "Value — Enter to apply" } else { "Value" };
+    let r = ui.add(field(&mut f.value).hint_text(hint).desired_width(width).margin(egui::vec2(10.0, 5.0)));
+    r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
+}
+
+fn filter_bar(ui: &mut egui::Ui, pal: &Palette, tab: &mut workspace::Tab, acts: &mut Vec<TableAct>) {
+    let cols = workspace::table_columns(tab);
+    let multiple = tab.filters.len() > 1;
+    let mut apply = false;
+    if multiple {
+        let mut remove = None;
+        egui::ScrollArea::vertical().id_salt(("filters", tab.id)).max_height(110.0).stick_to_bottom(true).show(ui, |ui| {
+            for (i, f) in tab.filters.iter_mut().enumerate() {
+                ui.push_id(i, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        apply |= filter_fields(ui, f, &cols);
+                        if icon_button(ui, pal, "×").on_hover_text("Remove condition").clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                });
+            }
+        });
+        if let Some(i) = remove {
+            tab.filters.remove(i);
+        }
+    }
+    ui.horizontal_wrapped(|ui| {
+        if multiple {
+            hand(ui.selectable_value(&mut tab.filter_any, false, "AND"));
+            hand(ui.selectable_value(&mut tab.filter_any, true, "OR"));
+        } else {
+            apply = filter_fields(ui, &mut tab.filters[0], &cols);
+        }
+        if icon_button(ui, pal, "+").on_hover_text("Add filter condition").clicked() {
+            tab.filters.push(workspace::Filter::default());
+        }
+        let complete = tab.filters.len() == 1 || tab.filters.iter().all(|f| {
+            f.column <= cols.len() && (!f.op.needs_value() || !f.value.trim().is_empty())
+        });
+        let button = ui.add_enabled_ui(complete, |ui| link_button(ui, pal, "Apply filter")).inner
+            .on_disabled_hover_text("Complete or remove empty conditions");
+        if complete && (apply || button.clicked()) {
+            acts.push(TableAct::ApplyFilter);
+        }
+        if (multiple || tab.applied_filter.is_some()) && link_button(ui, pal, "Clear").clicked() {
+            acts.push(TableAct::ClearFilter);
+        }
+    });
 }
 
 pub(crate) fn table_view(
@@ -536,57 +607,7 @@ pub(crate) fn table_view(
             ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0_f32, pal.border));
             if tab.view == View::Data && driver.filterable() {
                 ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    let cols = workspace::table_columns(tab);
-                    let col_label = if tab.filter.column == 0 {
-                        "Any column".to_string()
-                    } else {
-                        cols.get(tab.filter.column - 1).cloned().unwrap_or_default()
-                    };
-                    hand(
-                        egui::ComboBox::from_id_salt(("fcol", id))
-                            .selected_text(col_label)
-                            .width(140.0)
-                            .show_ui(ui, |ui| {
-                                hand(ui.selectable_value(&mut tab.filter.column, 0, "Any column"));
-                                for (i, c) in cols.iter().enumerate() {
-                                    hand(ui.selectable_value(&mut tab.filter.column, i + 1, c));
-                                }
-                            })
-                            .response,
-                    );
-                    if !tab.filter.op.available_for(tab.filter.column) {
-                        tab.filter.op = FilterOp::Contains;
-                    }
-                    hand(
-                        egui::ComboBox::from_id_salt(("fop", id))
-                            .selected_text(tab.filter.op.label())
-                            .width(100.0)
-                            .show_ui(ui, |ui| {
-                                for op in FilterOp::ALL.into_iter().filter(|op| op.available_for(tab.filter.column)) {
-                                    hand(ui.selectable_value(&mut tab.filter.op, op, op.label()));
-                                }
-                            })
-                            .response,
-                    );
-                    if tab.filter.op.needs_value() {
-                        let r = ui.add(
-                            field(&mut tab.filter.value)
-                                .hint_text("Value — Enter to apply")
-                                .desired_width(220.0)
-                                .margin(egui::vec2(10.0, 5.0)),
-                        );
-                        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                            acts.push(TableAct::ApplyFilter);
-                        }
-                    }
-                    if link_button(ui, pal, "+ Apply filter").clicked() {
-                        acts.push(TableAct::ApplyFilter);
-                    }
-                    if tab.filter.applied.is_some() && link_button(ui, pal, "Clear").clicked() {
-                        acts.push(TableAct::ClearFilter);
-                    }
-                });
+                filter_bar(ui, pal, tab, &mut acts);
                 ui.add_space(14.0);
             } else {
                 ui.add_space(8.0);
@@ -742,7 +763,7 @@ pub(crate) fn table_view(
                     });
                 }
                 if empty {
-                    let (message, label, action) = if tab.filter.applied.is_some() {
+                    let (message, label, action) = if tab.applied_filter.is_some() {
                         ("No matching rows", "Clear filter", TableAct::ClearFilter)
                     } else if tab.offset > 0 {
                         ("No rows on this page", "Previous page", TableAct::Page(-1))
