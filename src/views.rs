@@ -1162,27 +1162,60 @@ pub(crate) fn query_view(
 }
 
 pub(crate) fn sort_rows(rows: &mut [Vec<db::Cell>], c: usize, asc: bool) {
-    use std::cmp::Ordering;
-    rows.sort_by(|a, b| {
-        let ord = match (a.get(c), b.get(c)) {
-            (Some(db::Cell::Null), Some(db::Cell::Null)) => Ordering::Equal,
-            (Some(db::Cell::Null), _) => Ordering::Less,
-            (_, Some(db::Cell::Null)) => Ordering::Greater,
-            (Some(x), Some(y)) => {
-                let (dx, dy) = (x.display(), y.display());
-                match (dx.parse::<f64>(), dy.parse::<f64>()) {
-                    (Ok(a), Ok(b)) => a.partial_cmp(&b).unwrap_or(Ordering::Equal),
-                    _ => dx.to_lowercase().cmp(&dy.to_lowercase()),
-                }
+    use db::Cell;
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    enum Key {
+        Null,
+        Number(i64, i128),
+        Text(String),
+        Binary(Vec<u8>),
+    }
+    // Sort the float bits as in total_cmp, then resolve rounded integer ties exactly.
+    let numeric = |v: f64, exact: i128| {
+        let bits = v.to_bits() as i64;
+        Key::Number(if bits < 0 { bits ^ i64::MAX } else { bits }, exact)
+    };
+    let key = |row: &Vec<Cell>| match row.get(c) {
+        None | Some(Cell::Null) => Key::Null,
+        Some(Cell::Int(n)) => numeric(*n as f64, *n as i128),
+        Some(Cell::Real(v)) => numeric(*v, *v as i128),
+        Some(Cell::Text(s)) => {
+            if let Ok(n) = s.parse::<i128>() {
+                numeric(n as f64, n)
+            } else if let Ok(v) = s.parse::<f64>() {
+                numeric(v, v as i128)
+            } else {
+                Key::Text(s.to_lowercase())
             }
-            _ => Ordering::Equal,
-        };
-        if asc {
-            ord
-        } else {
-            ord.reverse()
         }
-    });
+        Some(Cell::Blob(b)) => Key::Binary(b.clone()),
+    };
+    if asc {
+        rows.sort_by_cached_key(key);
+    } else {
+        rows.sort_by_cached_key(|row| std::cmp::Reverse(key(row)));
+    }
+}
+
+#[test]
+fn result_sort_keeps_large_integers_and_mixed_types_in_order() {
+    use db::Cell::*;
+    let mut rows = vec![
+        vec![Text("1z".into())], vec![Int(i64::MAX)], vec![Int(i64::MAX - 1)],
+        vec![Real(2.5)], vec![Text("10".into())], vec![Int(2)], vec![Null],
+    ];
+    sort_rows(&mut rows, 0, true);
+    assert_eq!(rows[0][0], Null);
+    assert_eq!(rows[1][0], Int(2));
+    assert_eq!(rows[2][0], Real(2.5));
+    assert_eq!(rows[3][0], Text("10".into()));
+    assert_eq!(rows[4][0], Int(i64::MAX - 1));
+    assert_eq!(rows[5][0], Int(i64::MAX));
+    assert_eq!(rows[6][0], Text("1z".into()));
+    let mut reversed = rows.clone();
+    reversed.reverse();
+    sort_rows(&mut rows, 0, false);
+    assert_eq!(rows, reversed);
 }
 
 // --- dialogs ----------------------------------------------------------------------------
