@@ -160,14 +160,10 @@ impl Postgres {
                 }
             }
         }
-        if let Ok(idx) = self.run(&format!(
+        info.read_indexes(self.run(&format!(
             "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = {} AND tablename = {} ORDER BY indexname",
             s, t
-        )) {
-            for i in 0..idx.rows.len() {
-                info.indexes.push((idx.text(i, 0), idx.text(i, 1)));
-            }
-        }
+        )));
         info.ddl = self.pg_ddl(schema, table, &info);
         Ok(info)
     }

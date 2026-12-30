@@ -1078,6 +1078,21 @@ mod flow_tests {
         let before = draw(&mut ws, vec![]);
         assert!(before.iter().any(|(label, _)| label == "old_col"));
         assert!(before.iter().any(|(label, _)| label == "No indexes"));
+        // Exercise the other adapters' presentation without contacting an external server.
+        for driver in [Driver::Redis, Driver::Vertica, Driver::Elasticsearch] {
+            ws.cfg.driver = driver;
+            let labels = draw(&mut ws, vec![]);
+            assert!(labels.iter().any(|(label, _)| label == "Index information unavailable"));
+            assert!(!labels.iter().any(|(label, _)| label == "Indexes (0)"));
+        }
+        ws.cfg.driver = Driver::BigQuery;
+        assert!(draw(&mut ws, vec![]).iter().any(|(label, _)| label == "No partitioning or clustering"));
+        ws.cfg.driver = Driver::Sqlite;
+        ws.tab_mut(id).unwrap().info.as_mut().unwrap().read_indexes(Err("permission denied".into()));
+        let partial = draw(&mut ws, vec![]);
+        assert!(partial.iter().any(|(label, _)| label == "old_col"));
+        assert!(partial.iter().any(|(label, _)| label == "Could not load indexes"));
+        assert!(!partial.iter().any(|(label, _)| label == "No indexes"));
         ws.run_script(query, vec!["DROP TABLE items".into()]);
         wait(&mut ws, |w| !w.busy());
         ws.reload(id);

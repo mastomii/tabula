@@ -146,17 +146,13 @@ impl Engine for MySql {
                 }
             }
         }
-        if let Ok(idx) = self.run(&format!(
+        info.read_indexes(self.run(&format!(
             "SELECT INDEX_NAME, CONCAT(IF(NON_UNIQUE = 0, 'UNIQUE ', ''), INDEX_TYPE, ' (', \
                GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX SEPARATOR ', '), ')') \
              FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} \
              GROUP BY INDEX_NAME, NON_UNIQUE, INDEX_TYPE ORDER BY INDEX_NAME",
             s, t
-        )) {
-            for i in 0..idx.rows.len() {
-                info.indexes.push((idx.text(i, 0), idx.text(i, 1)));
-            }
-        }
+        )));
         if let Ok(ddl) = self.run(&format!("SHOW CREATE TABLE {}", d.qualified(schema, table))) {
             info.ddl = ddl.text(0, 1);
             if !info.ddl.is_empty() {

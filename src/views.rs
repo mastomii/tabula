@@ -939,19 +939,41 @@ fn structure(ui: &mut egui::Ui, pal: &Palette, tab: &workspace::Tab, driver: Dri
                     }
                 });
                 ui.add_space(18.0);
-                section(ui, pal, &format!("Indexes ({})", info.indexes.len()));
-                let rows: Vec<Vec<RichText>> = info
-                    .indexes
-                    .iter()
-                    .map(|(n, d)| {
-                        vec![RichText::new(n).strong().color(pal.text), RichText::new(d).monospace().color(pal.dim)]
-                    })
-                    .collect();
-                if rows.is_empty() {
+                let available = !matches!(driver, Driver::Redis | Driver::Vertica | Driver::Elasticsearch);
+                let heading = if driver == Driver::BigQuery {
+                    "Partitioning and clustering".into()
+                } else if available && info.index_error.is_none() {
+                    format!("Indexes ({})", info.indexes.len())
+                } else {
+                    "Indexes".into()
+                };
+                section(ui, pal, &heading);
+                if let Some(error) = &info.index_error {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Could not load indexes").color(pal.red)).on_hover_text(error);
+                        if soft_button(ui, pal, "Retry").clicked() {
+                            acts.push(TableAct::Reload);
+                        }
+                    });
+                } else if info.indexes.is_empty() {
+                    let message = if !available {
+                        "Index information unavailable"
+                    } else if driver == Driver::BigQuery {
+                        "No partitioning or clustering"
+                    } else {
+                        "No indexes"
+                    };
                     card(ui, pal, |ui| {
-                        ui.label(RichText::new("No indexes").color(pal.faint));
+                        ui.label(RichText::new(message).color(pal.dim));
                     });
                 } else {
+                    let rows = info
+                        .indexes
+                        .iter()
+                        .map(|(n, d)| {
+                            vec![RichText::new(n).strong().color(pal.text), RichText::new(d).monospace().color(pal.dim)]
+                        })
+                        .collect();
                     simple_table(ui, pal, &["Name", "Definition"], &[240.0], rows, |_| false);
                 }
                 ui.add_space(18.0);

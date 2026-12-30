@@ -1283,10 +1283,21 @@ pub struct TableInfo {
     pub references: BTreeMap<String, (String, String)>,
     /// (name, definition)
     pub indexes: Vec<(String, String)>,
+    pub index_error: Option<String>,
     pub ddl: String,
 }
 
 impl TableInfo {
+    /// Some engines can still provide columns and DDL when their index catalog is inaccessible.
+    pub(crate) fn read_indexes(&mut self, result: Result<ResultSet, String>) {
+        self.indexes.clear();
+        self.index_error = None;
+        match result {
+            Ok(rows) => self.indexes.extend((0..rows.rows.len()).map(|i| (rows.text(i, 0), rows.text(i, 1)))),
+            Err(e) => self.index_error = Some(e),
+        }
+    }
+
     pub fn pk_columns(&self) -> Vec<String> {
         self.columns.iter().filter(|c| c.pk).map(|c| c.name.clone()).collect()
     }
