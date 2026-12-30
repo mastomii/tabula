@@ -433,6 +433,9 @@ impl App {
                 if work.is_some() {
                     self.sealed_work = work;
                 }
+                if let Some(job) = self.export_job.take() {
+                    job.cancel();
+                }
                 self.workspaces.clear();
                 self.current = None;
                 self.dialog = None;

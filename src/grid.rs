@@ -587,30 +587,44 @@ fn cell_at<'a>(rs: &'a ResultSet, edits: Option<&'a Edits>, r: usize, c: usize) 
     }
 }
 
-/// Write a result set as CSV (RFC 4180 quoting).
-pub fn to_csv(rs: &ResultSet) -> String {
-    fn field(s: &str) -> String {
-        if s.contains([',', '"', '\n', '\r']) {
-            format!("\"{}\"", s.replace('"', "\"\""))
-        } else {
-            s.to_string()
-        }
+fn csv_field(s: &str) -> String {
+    if s.is_empty() || s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
     }
-    let mut out = String::new();
-    out.push_str(&rs.columns.iter().map(|c| field(c)).collect::<Vec<_>>().join(","));
-    out.push_str("\r\n");
+}
+
+/// Keep NULL unquoted and quote an empty string so they can round-trip distinctly.
+pub fn write_csv(
+    out: &mut impl std::io::Write,
+    rs: &ResultSet,
+    header: bool,
+    mut before_row: impl FnMut() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if header {
+        write!(out, "{}\r\n", rs.columns.iter().map(|c| csv_field(c)).collect::<Vec<_>>().join(","))?;
+    }
     for row in &rs.rows {
-        let line: Vec<String> = row
-            .iter()
-            .map(|c| match c {
-                Cell::Null => String::new(),
-                other => field(&other.display_exact()),
-            })
-            .collect();
-        out.push_str(&line.join(","));
-        out.push_str("\r\n");
+        before_row()?;
+        for (i, cell) in row.iter().enumerate() {
+            if i != 0 {
+                out.write_all(b",")?;
+            }
+            if !cell.is_null() {
+                out.write_all(csv_field(&cell.display_exact()).as_bytes())?;
+            }
+        }
+        out.write_all(b"\r\n")?;
     }
-    out
+    Ok(())
+}
+
+#[cfg(test)]
+pub fn to_csv(rs: &ResultSet) -> String {
+    let mut out = Vec::new();
+    write_csv(&mut out, rs, true, || Ok(())).unwrap();
+    String::from_utf8(out).unwrap()
 }
 
 #[allow(dead_code)]
@@ -630,6 +644,8 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(to_csv(&rs), "a,b\r\n\"x,y\",\r\n3,\"q\"\"\"\r\n");
+        let rs = ResultSet { rows: vec![vec![Cell::Null, Cell::Text(String::new())]], ..rs };
+        assert_eq!(to_csv(&rs), "a,b\r\n,\"\"\r\n");
     }
 
     #[test]

@@ -460,12 +460,24 @@ impl Driver {
 
     /// The SELECT for one page of a table, and the matching COUNT(*).
     pub fn page_sql(self, q: &PageQuery) -> (String, String) {
+        self.page_sql_with_keys(q, &[])
+    }
+
+    /// Break ties on every primary key column when streaming a table in batches.
+    pub fn page_sql_with_keys(self, q: &PageQuery, keys: &[String]) -> (String, String) {
         let from = self.qualified(&q.schema, &q.table);
         let filter = q.filter.as_ref().map(|w| format!(" WHERE {}", w)).unwrap_or_default();
-        let order = q
+        let mut order = q
             .order
             .as_ref()
             .map(|(c, asc)| format!(" ORDER BY {} {}", self.quote_ident(c), if *asc { "ASC" } else { "DESC" }));
+        for key in keys {
+            if q.order.as_ref().is_some_and(|(c, _)| c == key) {
+                continue;
+            }
+            let sep = if order.is_some() { ", " } else { " ORDER BY " };
+            order.get_or_insert_default().push_str(&format!("{sep}{} ASC", self.quote_ident(key)));
+        }
         let select = match self.paging() {
             Paging::OffsetFetch => format!(
                 "SELECT * FROM {}{}{} OFFSET {} ROWS FETCH NEXT {} ROWS ONLY",
@@ -1476,6 +1488,7 @@ pub enum Job {
     },
     /// A page of table data plus its total row count.
     Page(PageQuery),
+    Export(Box<crate::export::TableExport>),
     /// Statements run one after another; stops at the first error.
     Script {
         statements: Vec<String>,
@@ -1487,6 +1500,7 @@ pub enum Job {
 }
 
 pub enum Outcome {
+    Exported,
     Connected { version: String },
     Tables(Vec<TableRef>),
     Info(TableInfo),
@@ -1568,6 +1582,10 @@ fn handle(cfg: &ConnConfig, backend: &mut Option<Backend>, job: Job) -> Outcome 
         Job::Tables => b.tables().map(Outcome::Tables),
         Job::Info { schema, table } => b.table_info(&schema, &table).map(Outcome::Info),
         Job::Page(q) => b.page(&q).map(|(rows, total)| Outcome::Page { rows, total }),
+        Job::Export(export) => {
+            export.run(b);
+            Ok(Outcome::Exported)
+        }
         Job::Script { statements } => {
             let mut results = Vec::new();
             let mut error = None;

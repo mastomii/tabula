@@ -431,7 +431,25 @@ pub(crate) enum TableAct {
     Discard,
     Commit,
     Export,
+    ExportAll,
     View(View),
+}
+
+fn export_options(ui: &mut egui::Ui, tab: &workspace::Tab, driver: Driver, acts: &mut Vec<TableAct>) {
+    let ready = !tab.loading && tab.error.is_none() && !tab.has_edits();
+    ui.add_enabled_ui(ready, |ui| {
+        if ui.button("Export page as CSV").clicked() {
+            acts.push(TableAct::Export);
+            ui.close_menu();
+        }
+        if driver.filterable() && tab.info.as_ref().is_some_and(|info| info.columns.iter().any(|c| c.pk)) {
+            let label = if tab.filter.applied.is_some() { "Export all filtered rows as CSV" } else { "Export all rows as CSV" };
+            if ui.button(label).clicked() {
+                acts.push(TableAct::ExportAll);
+                ui.close_menu();
+            }
+        }
+    }).response.on_disabled_hover_text("Finish loading or resolve pending changes first");
 }
 
 pub(crate) fn table_view(
@@ -651,10 +669,7 @@ pub(crate) fn table_view(
                         if ui.available_width() < width + 320.0 {
                             ui.menu_button("More", |ui| {
                                 if let Some(p) = &tab.page {
-                                    if ui.button("Export page as CSV").clicked() {
-                                        acts.push(TableAct::Export);
-                                        ui.close_menu();
-                                    }
+                                    export_options(ui, tab, driver, &mut acts);
                                     ui.label(RichText::new(format!("{:.1} ms", p.elapsed_ms)).small().color(pal.dim));
                                     ui.separator();
                                 }
@@ -689,9 +704,7 @@ pub(crate) fn table_view(
                             acts.push(TableAct::PageSize(ps));
                         }
                         if let Some(p) = &tab.page {
-                            if soft_button(ui, pal, "Export CSV").on_hover_text("Export this page as CSV").clicked() {
-                                acts.push(TableAct::Export);
-                            }
+                            ui.menu_button("Export CSV", |ui| export_options(ui, tab, driver, &mut acts));
                             let duration = RichText::new(format!("{:.1} ms", p.elapsed_ms)).size(12.0).color(pal.faint);
                             ui.add(egui::Label::new(duration).truncate());
                         }
@@ -783,9 +796,10 @@ pub(crate) fn table_view(
             TableAct::Export => {
                 let tab = &ws.tabs[ti];
                 if let Some(p) = &tab.page {
-                    cmds.push(Cmd::Export(p.clone(), tab.title.clone()));
+                    cmds.push(Cmd::Export(p.clone().into(), format!("{}-page", tab.title)));
                 }
             }
+            TableAct::ExportAll => cmds.push(Cmd::ExportAll(id)),
             TableAct::View(v) => ws.tabs[ti].view = v,
         }
     }
@@ -1077,7 +1091,7 @@ pub(crate) fn query_view(
                         grid::GridEvent::Sort(c) => {
                             let asc = !matches!(tab.result_sort, Some((sc, true)) if sc == c);
                             tab.result_sort = Some((c, asc));
-                            sort_rows(&mut rs.rows, c, asc);
+                            sort_rows(&mut std::sync::Arc::make_mut(rs).rows, c, asc);
                         }
                         grid::GridEvent::Status(s) => cmds.push(Cmd::Status(s)),
                     }

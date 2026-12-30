@@ -100,7 +100,7 @@ pub struct Tab {
     // query tabs
     pub sql: String,
     pub cursor: (usize, usize),
-    pub results: Vec<ResultSet>,
+    pub results: Vec<std::sync::Arc<ResultSet>>,
     pub shown: usize,
     pub messages: Vec<(bool, String)>,
     pub running: bool,
@@ -224,6 +224,11 @@ impl Workspace {
 
     pub fn busy(&self) -> bool {
         self.session.in_flight > 0
+    }
+
+    pub fn export_table(&mut self, request: crate::export::TableExport) {
+        // Completion and progress go directly to the app even if this tab closes.
+        self.session.send(Job::Export(Box::new(request)));
     }
 
     fn submit(&mut self, job: Job, target: Target) {
@@ -546,7 +551,8 @@ impl Workspace {
                         if let Some(e) = &error {
                             tab.messages.push((false, e.clone()));
                         }
-                        let with_rows: Vec<ResultSet> = results.into_iter().filter(|r| r.has_rows()).collect();
+                        let with_rows: Vec<_> =
+                            results.into_iter().filter(|r| r.has_rows()).map(std::sync::Arc::new).collect();
                         tab.shown = with_rows.len().saturating_sub(1);
                         tab.result_sort = None;
                         tab.result_grid = GridState::default();
@@ -977,7 +983,7 @@ mod flow_tests {
         let q = ws.tabs.last().unwrap().id;
         let stmts = ws.statements_to_run(q, true);
         assert_eq!(stmts.len(), 3);
-        ws.tab_mut(q).unwrap().results.push(ResultSet::default());
+        ws.tab_mut(q).unwrap().results.push(ResultSet::default().into());
         ws.run_script(q, stmts);
         assert!(ws.tab(q).unwrap().results.is_empty(), "no stale result available for export");
         wait(&mut ws, |w| w.tab(q).map(|t| !t.running).unwrap_or(false));

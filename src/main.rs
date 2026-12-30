@@ -7,6 +7,7 @@ mod drafts;
 mod driver;
 mod editor;
 mod engines;
+mod export;
 mod grid;
 mod icons;
 mod layout;
@@ -171,7 +172,8 @@ enum Cmd {
     Status(String),
     Commit(u64),
     Run(u64, bool),
-    Export(ResultSet, String),
+    Export(std::sync::Arc<ResultSet>, String),
+    ExportAll(u64),
     NewQuery(String),
     ImportUrl,
     Reconnect,
@@ -191,6 +193,7 @@ enum Cmd {
 struct App {
     saved: Saved,
     updates: updates::Updates,
+    export_job: Option<export::Progress>,
     workspaces: Vec<Workspace>,
     current: Option<usize>,
     dialog: Option<Dialog>,
@@ -230,6 +233,7 @@ impl App {
         App {
             saved,
             updates: updates::Updates::default(),
+            export_job: None,
             workspaces: Vec::new(),
             current: None,
             dialog: None,
@@ -436,21 +440,6 @@ impl App {
         }
     }
 
-    fn export(&mut self, rs: ResultSet, name: String) {
-        let Some(path) = rfd::FileDialog::new()
-            .set_title("Export CSV")
-            .set_file_name(format!("{}.csv", name))
-            .add_filter("CSV", &["csv"])
-            .save_file()
-        else {
-            return;
-        };
-        match std::fs::write(&path, grid::to_csv(&rs)) {
-            Ok(_) => self.status = format!("Exported {} rows to {}", rs.rows.len(), path.display()),
-            Err(e) => self.dialog = Some(Dialog::Message("Export failed".into(), e.to_string())),
-        }
-    }
-
     fn close_tab(&mut self, i: usize) {
         let Some(ws) = self.ws_mut() else { return };
         let Some(tab) = ws.tabs.get(i) else { return };
@@ -473,7 +462,8 @@ impl App {
                 Cmd::Status(s) => self.status = s,
                 Cmd::Commit(t) => self.request_commit(t),
                 Cmd::Run(t, all) => self.request_run(t, all),
-                Cmd::Export(rs, name) => self.export(rs, name),
+                Cmd::Export(rs, name) => self.export_result(rs, name),
+                Cmd::ExportAll(id) => self.export_all(id),
                 Cmd::NewQuery(sql) => {
                     if let Some(ws) = self.ws_mut() {
                         ws.new_query(&sql);
@@ -741,6 +731,12 @@ impl eframe::App for App {
             self.style_key = Some(key);
         }
 
+        if let Some(job) = &self.export_job {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                job.cancel();
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+        }
         // Nothing but the lock screen until the master password is entered.
         if self.saved.locked() {
             ctx.layer_painter(egui::LayerId::background()).rect_filled(ctx.screen_rect(), window_rounding(ctx), pal.window);
@@ -787,10 +783,12 @@ impl eframe::App for App {
         self.sidebar(ctx, &pal, &mut cmds);
         self.central(ctx, &pal, &mut cmds);
         self.run_cmds(ctx, cmds);
+        self.export_progress(ctx);
         self.dialogs(ctx, &pal);
         self.finder_ui(ctx, &pal);
         if self.shot.is_none() {
-            let busy = self.workspaces.iter().any(|w| w.tabs.iter().any(|t| t.has_edits() || t.write_in_flight()));
+            let busy = self.export_job.is_some()
+                || self.workspaces.iter().any(|w| w.tabs.iter().any(|t| t.has_edits() || t.write_in_flight()));
             self.updates.show(ctx, &pal, self.saved.settings.auto_update, busy);
         }
         if self.shot.is_none()
