@@ -615,6 +615,8 @@ pub(crate) fn table_view(
     } else {
         // Bottom bar: row actions, pending changes, pagination.
         let pending = !tab.edits.is_empty();
+        let empty = !pending && !tab.loading && tab.error.is_none()
+            && tab.page.as_ref().is_some_and(|rs| rs.rows.is_empty());
         let split = pending && ui.available_width() - PAGE_X * 2.0 < 800.0;
         egui::TopBottomPanel::bottom(egui::Id::new(("tbl-bottom", id)))
             .exact_height(if split { 56.0 + CONTROL_H + ui.spacing().item_spacing.y } else { 56.0 })
@@ -646,7 +648,7 @@ pub(crate) fn table_view(
                     ui.horizontal(|ui| pending_actions(ui, &mut acts));
                 }
                 ui.horizontal_centered(|ui| {
-                    if editable {
+                    if editable && !empty {
                         ui.add_enabled_ui(!tab.loading, |ui| {
                             if soft_button(ui, pal, "+ Row").on_hover_text("Add a new row").clicked() {
                                 acts.push(TableAct::AddRow);
@@ -656,7 +658,7 @@ pub(crate) fn table_view(
                                 acts.push(TableAct::DeleteRow);
                             }
                         });
-                    } else {
+                    } else if !editable {
                         ui.label(RichText::new("View · read-only").small().color(pal.faint));
                     }
                     if pending && !split {
@@ -685,7 +687,7 @@ pub(crate) fn table_view(
                         } else {
                             format!("{}–{}", tab.offset + 1, tab.offset + shown)
                         };
-                        let of = total.map(|t| format!(" of {}", group_digits(t))).unwrap_or_default();
+                        let of = total.filter(|&t| t > 0).map(|t| format!(" of {}", group_digits(t))).unwrap_or_default();
                         let range = format!("{}{}", range, of);
                         let text = RichText::new(&range).size(12.0).color(pal.dim);
                         // Use the space left after the edit controls and arrows, including long row counts.
@@ -753,6 +755,25 @@ pub(crate) fn table_view(
                         ui.set_width(ui.available_width());
                         ui.label(RichText::new(err).color(pal.red).monospace());
                     });
+                }
+                if empty {
+                    let (message, label, action) = if tab.filter.applied.is_some() {
+                        ("No matching rows", "Clear filter", TableAct::ClearFilter)
+                    } else if tab.offset > 0 {
+                        ("No rows on this page", "Previous page", TableAct::Page(-1))
+                    } else if editable {
+                        ("This table is empty", "Add row", TableAct::AddRow)
+                    } else {
+                        ("No rows to display", "Refresh", TableAct::Reload)
+                    };
+                    ui.vertical_centered(|ui| {
+                        ui.add_space((ui.available_height() * 0.3).max(8.0));
+                        ui.label(RichText::new(message).color(pal.dim));
+                        if accent_button(ui, pal, label).clicked() {
+                            acts.push(action);
+                        }
+                    });
+                    return;
                 }
                 let workspace::Tab { page, grid: gstate, edits, info, sort, .. } = tab;
                 match page {
