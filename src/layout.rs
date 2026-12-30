@@ -346,7 +346,7 @@ impl App {
     pub(crate) fn central(&mut self, ctx: &egui::Context, pal: &Palette, cmds: &mut Vec<Cmd>) {
         let settings = self.saved.settings.clone();
         let saved_count = self.saved.connections.len();
-        let recent: Vec<ConnConfig> = self.saved.connections.iter().take(9).cloned().collect();
+        let recent = &self.saved.connections[..saved_count.min(9)];
         let card = egui::Frame::none().fill(pal.content).rounding(CARD_ROUNDING).outer_margin(egui::Margin {
             // The sidebar's own margin is the gap on the left; without it, use the gutter.
             left: if settings.sidebar_hidden { GUTTER } else { 0.0 },
@@ -361,7 +361,7 @@ impl App {
             let Some(ws) = self.current.and_then(|i| self.workspaces.get_mut(i)) else {
                 crumb_bar(ui, pal, &["Home"], settings.sidebar_hidden, cmds);
                 ui.multiply_opacity(motion::appear(ui.ctx(), egui::Id::new("page"), 0, motion::SLOW));
-                welcome(ui, pal, &recent, saved_count, cmds);
+                welcome(ui, pal, recent, saved_count, cmds);
                 return;
             };
             if let ConnState::Failed(e) = &ws.state {

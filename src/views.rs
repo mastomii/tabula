@@ -976,6 +976,11 @@ pub(crate) fn query_view(
                             ui.close_menu();
                         }
                     }
+                    ui.separator();
+                    if ui.button("Query history…").clicked() {
+                        cmds.push(Cmd::History);
+                        ui.close_menu();
+                    }
                 });
                 if let Some(script) = &tab.script {
                     let (status, cancel_hint) = script.status();

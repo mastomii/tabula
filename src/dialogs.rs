@@ -74,7 +74,7 @@ impl ConnDraft {
         ConnDraft {
             editing: Some(cfg.id),
             port: if cfg.port == 0 { String::new() } else { cfg.port.to_string() },
-            cfg: cfg.clone(),
+            cfg: ConnConfig { history: None, ..cfg.clone() },
             test: None,
             test_result: None,
             error: None,
@@ -436,16 +436,21 @@ pub(crate) fn url_import(ui: &mut egui::Ui, pal: &Palette, d: &mut ConnDraft, ex
     ui.label(RichText::new(text).size(12.0).color(color));
 }
 
-/// Never carry a page, its keys or pending SQL across database sessions.
-fn update_connection(ws: &mut Workspace, cfg: &ConnConfig, ctx: &egui::Context) -> Result<(), String> {
-    let metadata_only = ConnConfig {
+fn same_target(previous: &ConnConfig, cfg: &ConnConfig) -> bool {
+    let target = ConnConfig {
         name: cfg.name.clone(),
         tag: cfg.tag.clone(),
         safe_mode: cfg.safe_mode,
-        ..ws.cfg.clone()
+        history: None,
+        ..previous.clone()
     };
-    if metadata_only == *cfg {
-        ws.cfg = metadata_only;
+    target == *cfg
+}
+
+/// Never carry a page, its keys or pending SQL across database sessions.
+fn update_connection(ws: &mut Workspace, cfg: &ConnConfig, ctx: &egui::Context) -> Result<(), String> {
+    if same_target(&ws.cfg, cfg) {
+        ws.cfg = cfg.clone();
         return Ok(());
     }
     for tab in &ws.tabs {
@@ -518,6 +523,7 @@ impl App {
             keep = false;
         }
         match &mut dialog {
+            Dialog::History(state) => keep &= self.history_dialog(ctx, pal, state),
             Dialog::Inspect(row) => keep &= row.show(ctx, pal),
             Dialog::Recovered(drafts) => keep = self.review_drafts(ctx, pal, drafts),
             Dialog::Connection(d) => keep &= self.connection_dialog(ctx, pal, d),
@@ -563,7 +569,7 @@ impl App {
                         let statements = std::mem::take(&mut c.statements);
                         match c.action {
                             ConfirmAction::Apply => ws.apply(c.tab, statements),
-                            ConfirmAction::Script => ws.run_script(c.tab, statements),
+                            ConfirmAction::Script => self.submit_query(c.conn, c.tab, statements),
                         }
                     }
                 }
@@ -815,6 +821,11 @@ impl App {
                 };
                 ui.add(egui::Label::new(RichText::new(text).small().color(color)).wrap());
             }
+            if let Some(previous) = self.saved.connections.iter().find(|c| Some(c.id) == d.editing && c.history.is_some()) {
+                if d.finish().is_ok_and(|cfg| !same_target(previous, &cfg)) {
+                    ui.colored_label(pal.amber, "Saving these changes clears query history and pins and turns recording off.");
+                }
+            }
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 let testing = d.test.is_some();
@@ -855,7 +866,7 @@ impl App {
         });
         if let Some(connect) = save {
             match d.finish() {
-                Ok(cfg) => {
+                Ok(mut cfg) => {
                     let id = cfg.id;
                     if let Some(i) = self.ws_index(id) {
                         if let Err(e) = update_connection(&mut self.workspaces[i], &cfg, ctx) {
@@ -864,6 +875,9 @@ impl App {
                         }
                     }
                     if let Some(existing) = self.saved.connections.iter_mut().find(|c| c.id == id) {
+                        if same_target(existing, &cfg) {
+                            cfg.history = existing.history.take();
+                        }
                         *existing = cfg;
                     } else {
                         self.saved.connections.push(cfg);
@@ -896,8 +910,8 @@ impl App {
         };
         // Reserve matching actions even if hundreds of table names match.
         let mut groups = [Vec::new(), Vec::new(), Vec::new()];
-        for a in ["New connection", "Open SQLite file", "New SQL query", "Settings"] {
-            if a == "New SQL query" && self.ws().is_none() {
+        for a in ["New connection", "Open SQLite file", "New SQL query", "Query history", "Settings"] {
+            if matches!(a, "New SQL query" | "Query history") && self.ws().is_none() {
                 continue;
             }
             if let Some(score) = rank(a) {
@@ -1086,6 +1100,7 @@ impl App {
                             self.dialog = Some(Dialog::Connection(ConnDraft::new(self.saved.next_id())))
                         }
                         "Open SQLite file" => self.open_file(ctx),
+                        "Query history" => self.dialog = Some(Dialog::History(Default::default())),
                         "New SQL query" => {
                             if let Some(ws) = self.ws_mut() {
                                 ws.new_query("");

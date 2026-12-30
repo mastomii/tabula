@@ -666,6 +666,8 @@ pub struct ConnConfig {
     /// Reach the database through an SSH server (a local port forward).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh: Option<SshConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) history: Option<crate::history::History>,
 }
 
 fn yes() -> bool {
@@ -774,6 +776,7 @@ impl ConnConfig {
             safe_mode: true,
             params: BTreeMap::new(),
             ssh: None,
+            history: None,
         }
     }
 
@@ -1899,6 +1902,7 @@ mod tests {
             safe_mode: false,
             params: Default::default(),
             ssh: None,
+            history: None,
         };
         let mut b = Backend::connect(&cfg).unwrap();
         b.run("CREATE TABLE p (id INTEGER PRIMARY KEY, name TEXT NOT NULL, price REAL)").unwrap();

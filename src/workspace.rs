@@ -223,7 +223,8 @@ fn next_tab_id() -> u64 {
 }
 
 impl Workspace {
-    pub fn open(cfg: ConnConfig, ctx: &egui::Context, page_size: usize) -> Workspace {
+    pub fn open(mut cfg: ConnConfig, ctx: &egui::Context, page_size: usize) -> Workspace {
+        cfg.history = None;
         let session = Session::start(cfg.clone(), ctx.clone());
         let mut ws = Workspace {
             cfg,
@@ -1189,6 +1190,7 @@ mod flow_tests {
             safe_mode: false,
             params: Default::default(),
             ssh: None,
+            history: None,
         };
         let mut ws = Workspace::open(cfg, &egui::Context::default(), 50);
         wait(&mut ws, |w| matches!(w.state, ConnState::Ready) && !w.tables_loading);
@@ -1275,6 +1277,7 @@ mod flow_tests {
             safe_mode: false,
             params: Default::default(),
             ssh: None,
+            history: None,
         };
         let mut ws = Workspace::open(cfg, &egui::Context::default(), 50);
         ws.new_query("select 1;\nselect 2;\nselect 3");

@@ -542,6 +542,7 @@ pub fn sample_connection(id: u64) -> Result<ConnConfig, String> {
         safe_mode: false,
         params: Default::default(),
         ssh: None,
+        history: None,
     })
 }
 
