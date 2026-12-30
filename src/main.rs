@@ -222,9 +222,10 @@ impl App {
     fn new(ctx: &egui::Context, shot: Option<Shot>) -> App {
         install_fonts(ctx);
         egui_extras::install_image_loaders(ctx);
+        let first_run = matches!(store::data_dir().join("connections.json").try_exists(), Ok(false));
         let mut saved = store::load();
         let mut status = "Ready".to_string();
-        if saved.connections.is_empty() && !saved.protected() {
+        if first_run && saved.connections.is_empty() && !saved.protected() {
             // First run: offer something to click right away.
             match store::sample_connection(1) {
                 Ok(c) => {

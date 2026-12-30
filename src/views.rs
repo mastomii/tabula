@@ -187,12 +187,6 @@ pub(crate) fn welcome(ui: &mut egui::Ui, pal: &Palette, recent: &[ConnConfig], c
                     count_badge(ui, pal, &count.to_string());
                 }
             });
-            ui.add_space(2.0);
-            ui.label(
-                RichText::new("Your saved databases: relational, analytics, NoSQL and embedded engines alike.")
-                    .size(13.5)
-                    .color(pal.dim),
-            );
             ui.add_space(18.0);
             ui.horizontal(|ui| {
                 if accent_button(ui, pal, "+ New connection").on_hover_text("Ctrl+N").clicked() {
@@ -204,7 +198,9 @@ pub(crate) fn welcome(ui: &mut egui::Ui, pal: &Palette, recent: &[ConnConfig], c
                 if soft_button(ui, pal, "Open SQLite file…").on_hover_text("Ctrl+O").clicked() {
                     cmds.push(Cmd::OpenFile);
                 }
-                if link_button(ui, pal, "Open sample database").clicked() {
+                if !recent.iter().any(|c| c.driver == Driver::Sqlite && c.path.ends_with("sample.sqlite"))
+                    && link_button(ui, pal, "Open sample database").clicked()
+                {
                     cmds.push(Cmd::OpenSample);
                 }
             });
@@ -213,11 +209,7 @@ pub(crate) fn welcome(ui: &mut egui::Ui, pal: &Palette, recent: &[ConnConfig], c
             if recent.is_empty() {
                 ui.add_space(60.0);
                 ui.vertical_centered(|ui| {
-                    logo(ui, pal, 56.0);
-                    ui.add_space(14.0);
-                    ui.label(RichText::new("Tabula").font(theme::brand(28.0)).color(pal.text));
-                    ui.add_space(4.0);
-                    ui.label(RichText::new("No connections yet. Create one, or open a SQLite file.").color(pal.dim));
+                    ui.label(RichText::new("No saved connections yet").color(pal.dim));
                 });
                 return;
             }
