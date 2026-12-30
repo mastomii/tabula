@@ -503,22 +503,16 @@ pub(crate) fn table_view(
         .show_inside(ui, |ui| {
             let (schema, name) = tab.table().map(|(s, n, _)| (s.to_string(), n.to_string())).unwrap_or_default();
             ui.horizontal(|ui| {
-                ui.label(RichText::new(&name).font(theme::semibold(24.0)).color(pal.text));
+                ui.add(egui::Label::new(RichText::new(&name).font(theme::semibold(20.0)).color(pal.text))
+                    .truncate()).on_hover_text(&name);
                 if let Some(t) = tab.total {
-                    ui.add_space(2.0);
                     count_badge(ui, pal, &group_digits(t));
                 }
+                let kind = if rel == RelKind::View { "View" } else { "Table" };
+                let location = if schema.is_empty() { kind } else { &schema };
+                let details = format!("{} · {}", location, driver.label());
+                ui.add(egui::Label::new(RichText::new(&details).color(pal.dim)).truncate()).on_hover_text(details);
             });
-            ui.add_space(2.0);
-            let kind = if rel == RelKind::View { "View" } else { "Table" };
-            let place = if schema.is_empty() { String::new() } else { format!(" in {}", schema) };
-            let mode = if editable {
-                "Double-click a cell to edit, Ctrl+S to commit."
-            } else if rel == RelKind::Table {
-                "Read-only here; change data from the query editor."
-            } else {
-                "Read-only."
-            };
             tab.navigation_blocked &= tab.has_edits();
             if tab.navigation_blocked {
                 let action = if tab.grid.editing.is_some() {
@@ -527,12 +521,8 @@ pub(crate) fn table_view(
                     "Commit or discard your changes in Data before continuing."
                 };
                 ui.label(RichText::new(action).size(13.5).color(pal.amber));
-            } else {
-                ui.label(
-                    RichText::new(format!("{}{} · {}. {}", kind, place, driver.label(), mode)).size(13.5).color(pal.dim),
-                );
             }
-            ui.add_space(18.0);
+            ui.add_space(8.0);
             // View tabs, with actions on the right, over a hairline.
             let row = ui.horizontal(|ui| {
                 let cur = if tab.view == View::Data { 0 } else { 1 };
@@ -659,7 +649,7 @@ pub(crate) fn table_view(
                             }
                         });
                     } else if !editable {
-                        ui.label(RichText::new("View · read-only").small().color(pal.faint));
+                        ui.label(RichText::new("Read-only").small().color(pal.faint));
                     }
                     if pending && !split {
                         ui.add_space(8.0);
