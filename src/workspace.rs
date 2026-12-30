@@ -215,7 +215,6 @@ impl Workspace {
             last_status: None,
         };
         ws.submit(Job::Connect, Target::Connect);
-        ws.submit(Job::Tables, Target::Tables);
         ws
     }
 
@@ -243,7 +242,6 @@ impl Workspace {
         self.state = ConnState::Connecting;
         self.tables_loading = true;
         self.submit(Job::Connect, Target::Connect);
-        self.submit(Job::Tables, Target::Tables);
         for t in &mut self.tabs {
             t.loading = false;
             t.script = None;
@@ -482,6 +480,7 @@ impl Workspace {
                 (Target::Connect, Outcome::Connected { version }) => {
                     self.state = ConnState::Ready;
                     self.version = version;
+                    self.refresh_tables();
                     status = Some(format!("Connected to {}", self.cfg.name));
                 }
                 (Target::Connect, Outcome::Failed(e)) => {
@@ -896,6 +895,23 @@ mod flow_tests {
         assert_eq!(first.messages, vec![(false, "Query canceled.".to_owned())]);
         assert_eq!(ws.tab(b).unwrap().results[0].rows[0][0], Cell::Int(0));
         assert!(!active.cancel(), "a past control must not interrupt a later job");
+    }
+
+    #[test]
+    fn failed_connection_does_not_retry_by_listing_tables() {
+        let cfg = ConnConfig::new(1, Driver::Sqlite);
+        let ctx = egui::Context::default();
+        let mut ws = Workspace::open(cfg, &ctx, 100);
+        assert_eq!(ws.pending.len(), 1);
+        wait(&mut ws, |w| !w.busy());
+        assert!(matches!(ws.state, ConnState::Failed(_)));
+        assert!(!ws.tables_loading);
+        ws.cfg.path = ":memory:".into();
+        ws.reconnect(&ctx);
+        assert_eq!(ws.pending.len(), 1);
+        wait(&mut ws, |w| !w.busy());
+        assert!(matches!(ws.state, ConnState::Ready));
+        assert!(!ws.tables_loading);
     }
 
     #[test]
