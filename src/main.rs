@@ -352,6 +352,9 @@ impl App {
     fn request_commit(&mut self, tab_id: u64) {
         let Some(ws) = self.ws_mut() else { return };
         if let Some(tab) = ws.tabs.iter_mut().find(|t| t.id == tab_id) {
+            if tab.loading {
+                return;
+            }
             if let Some(page) = &tab.page {
                 grid::finish_edit(&mut tab.grid, &mut tab.edits, page);
             }

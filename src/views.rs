@@ -596,12 +596,14 @@ pub(crate) fn table_view(
                             Some(pal.amber),
                         );
                         ui.add_space(4.0);
-                        if soft_button(ui, pal, "Discard").clicked() {
-                            acts.push(TableAct::Discard);
-                        }
-                        if accent_button(ui, pal, "Commit changes").on_hover_text("Ctrl+S").clicked() {
-                            acts.push(TableAct::Commit);
-                        }
+                        ui.add_enabled_ui(!tab.loading, |ui| {
+                            if soft_button(ui, pal, "Discard").clicked() {
+                                acts.push(TableAct::Discard);
+                            }
+                            if accent_button(ui, pal, "Commit changes").on_hover_text("Ctrl+S").clicked() {
+                                acts.push(TableAct::Commit);
+                            }
+                        });
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let total = tab.total;

@@ -398,9 +398,11 @@ impl Workspace {
     }
 
     pub fn apply(&mut self, id: u64, statements: Vec<String>) {
-        if let Some(tab) = self.tab_mut(id) {
-            tab.loading = true;
+        let Some(tab) = self.tab_mut(id) else { return };
+        if tab.loading || tab.edits.is_empty() {
+            return;
         }
+        tab.loading = true;
         self.submit(Job::Apply { statements }, Target::Apply(id));
     }
 
@@ -913,7 +915,9 @@ mod flow_tests {
         }
         let stmts = ws.commit_statements(id).unwrap();
         assert_eq!(stmts.len(), 3);
+        ws.apply(id, stmts.clone());
         ws.apply(id, stmts);
+        assert_eq!(ws.pending.len(), 1, "a second Ctrl+S must not queue another write");
         wait(&mut ws, |w| w.tab(id).map(|t| !t.loading).unwrap_or(false));
         if let Some(e) = &ws.tab(id).unwrap().error {
             panic!("commit error: {}", e);
