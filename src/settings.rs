@@ -756,6 +756,11 @@ fn data(ui: &mut egui::Ui, pal: &Palette, s: &mut store::Settings) {
     section(ui, pal, "Data");
     ui.add_space(4.0);
     egui::Grid::new("settings-data").num_columns(2).spacing([18.0, 12.0]).show(ui, |ui| {
+        field_label(ui, pal, "Row density");
+        if let Some(index) = segmented(ui, pal, &["Comfortable", "Compact"], usize::from(s.compact_rows)) {
+            s.compact_rows = index == 1;
+        }
+        ui.end_row();
         field_label(ui, pal, "Rows per page");
         hand(
             egui::ComboBox::from_id_salt("page-size")

@@ -54,6 +54,7 @@ pub struct GridOpts<'a> {
     pub editable: bool,
     pub row_offset: usize,
     pub font: f32,
+    pub compact: bool,
     pub sort: &'a [(usize, bool)],
     pub multi_sort: bool,
     pub meta: Option<&'a [ColumnInfo]>,
@@ -89,7 +90,11 @@ pub fn show(
     let editable = opts.editable && edits.is_some();
     let font = egui::FontId::proportional(opts.font);
     // Cells touch (no item spacing), so the row height is the full row pitch.
-    let row_h = (opts.font * 2.45).round().max(28.0);
+    let row_h = if opts.compact {
+        (opts.font * 1.9).round().max(24.0)
+    } else {
+        (opts.font * 2.45).round().max(28.0)
+    };
     let header_h = row_h + 2.0;
     // Grid lines and the selection frame are filled rectangles on whole device pixels,
     // so every side comes out the same width at any display scale.
