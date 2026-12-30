@@ -90,6 +90,7 @@ pub struct Tab {
     pub edits: Edits,
     pub grid: GridState,
     pub loading: bool,
+    pub navigation_blocked: bool,
     pub error: Option<String>,
     // query tabs
     pub sql: String,
@@ -119,6 +120,7 @@ impl Tab {
             edits: Edits::default(),
             grid: GridState::default(),
             loading: false,
+            navigation_blocked: false,
             error: None,
             sql: String::new(),
             cursor: (0, 0),
@@ -134,6 +136,10 @@ impl Tab {
 
     pub fn is_query(&self) -> bool {
         self.kind == TabKind::Query
+    }
+
+    pub fn has_edits(&self) -> bool {
+        self.grid.editing.is_some() || !self.edits.is_empty()
     }
 
     pub fn table(&self) -> Option<(&str, &str, RelKind)> {
@@ -301,9 +307,20 @@ impl Workspace {
         }
     }
 
+    // Edits refer to row positions on the current page. Guard before changing
+    // the query or the offset, including refreshes from keyboard shortcuts.
+    fn navigation_tab(&mut self, id: u64) -> Option<&mut Tab> {
+        let tab = self.tab_mut(id)?;
+        if tab.loading {
+            return None;
+        }
+        tab.navigation_blocked = tab.has_edits();
+        (!tab.navigation_blocked).then_some(tab)
+    }
+
     /// Reload a table tab: structure then the current page.
     pub fn reload(&mut self, id: u64) {
-        let Some(tab) = self.tab_mut(id) else { return };
+        let Some(tab) = self.navigation_tab(id) else { return };
         let Some((schema, name, _)) = tab.table() else { return };
         let job = Job::Info { schema: schema.to_string(), table: name.to_string() };
         tab.loading = true;
@@ -311,7 +328,7 @@ impl Workspace {
         self.submit(job, Target::Info(id));
     }
 
-    pub fn load_page(&mut self, id: u64) {
+    fn load_page(&mut self, id: u64) {
         let page_size = self.page_size;
         let Some(tab) = self.tab_mut(id) else { return };
         let Some(q) = page_query(tab, page_size) else { return };
@@ -323,47 +340,48 @@ impl Workspace {
     /// Build and apply the WHERE clause from the filter bar.
     pub fn apply_filter(&mut self, id: u64) {
         let driver = self.driver();
-        if let Some(tab) = self.tab_mut(id) {
-            let cols = table_columns(tab);
-            tab.filter.applied = filter_sql(driver, &cols, &tab.filter);
-            tab.offset = 0;
-        }
+        let Some(tab) = self.navigation_tab(id) else { return };
+        let cols = table_columns(tab);
+        tab.filter.applied = filter_sql(driver, &cols, &tab.filter);
+        tab.offset = 0;
         self.load_page(id);
     }
 
     pub fn clear_filter(&mut self, id: u64) {
-        if let Some(tab) = self.tab_mut(id) {
-            tab.filter = Filter::default();
-            tab.offset = 0;
-        }
+        let Some(tab) = self.navigation_tab(id) else { return };
+        tab.filter = Filter::default();
+        tab.offset = 0;
         self.load_page(id);
     }
 
     pub fn sort_by(&mut self, id: u64, col: usize) {
-        if let Some(tab) = self.tab_mut(id) {
-            let name = tab.page.as_ref().and_then(|p| p.columns.get(col)).cloned();
-            if let Some(name) = name {
-                tab.sort = match &tab.sort {
-                    Some((c, true)) if *c == name => Some((name, false)),
-                    Some((c, false)) if *c == name => None,
-                    _ => Some((name, true)),
-                };
-                tab.offset = 0;
-            }
-        }
+        let Some(tab) = self.navigation_tab(id) else { return };
+        let Some(name) = tab.page.as_ref().and_then(|p| p.columns.get(col)).cloned() else { return };
+        tab.sort = match &tab.sort {
+            Some((c, true)) if *c == name => Some((name, false)),
+            Some((c, false)) if *c == name => None,
+            _ => Some((name, true)),
+        };
+        tab.offset = 0;
         self.load_page(id);
     }
 
     pub fn go_page(&mut self, id: u64, delta: i64) {
         let size = self.page_size as i64;
-        if let Some(tab) = self.tab_mut(id) {
-            let max = tab.total.map(|t| t as i64).unwrap_or(i64::MAX);
-            let next = (tab.offset as i64 + delta * size).max(0);
-            if next >= max && delta > 0 {
-                return;
-            }
-            tab.offset = next as usize;
+        let Some(tab) = self.navigation_tab(id) else { return };
+        let max = tab.total.map(|t| t as i64).unwrap_or(i64::MAX);
+        let next = (tab.offset as i64 + delta * size).max(0);
+        if next >= max && delta > 0 {
+            return;
         }
+        tab.offset = next as usize;
+        self.load_page(id);
+    }
+
+    pub fn set_page_size(&mut self, id: u64, size: usize) {
+        let Some(tab) = self.navigation_tab(id) else { return };
+        tab.offset = 0;
+        self.page_size = size;
         self.load_page(id);
     }
 
@@ -462,12 +480,14 @@ impl Workspace {
                 }
                 (Target::Page(id), Outcome::Page { rows, total }) => {
                     if let Some(tab) = self.tab_mut(id) {
+                        tab.loading = false;
+                        if tab.has_edits() {
+                            tab.navigation_blocked = true;
+                            continue;
+                        }
                         status = Some(format!("{} · {} rows · {:.1} ms", tab.title, rows.rows.len(), rows.elapsed_ms));
                         tab.page = Some(rows);
                         tab.total = total;
-                        tab.loading = false;
-                        tab.edits.clear();
-                        tab.grid.editing = None;
                     }
                 }
                 (Target::Page(id), Outcome::Failed(e)) => {
@@ -782,6 +802,63 @@ mod flow_tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         panic!("timed out");
+    }
+
+    #[test]
+    fn navigation_preserves_active_and_pending_edits() {
+        let mut cfg = ConnConfig::new(1, Driver::Sqlite);
+        cfg.path = ":memory:".into();
+        let mut ws = Workspace::open(cfg, &egui::Context::default(), 1);
+        ws.new_query("CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1), (2);");
+        let query = ws.active_tab().unwrap().id;
+        ws.run_script(query, ws.statements_to_run(query, true));
+        wait(&mut ws, |w| !w.busy());
+        let table = ws.tables.iter().find(|t| t.name == "t").unwrap().clone();
+        ws.open_table(&table, View::Data);
+        wait(&mut ws, |w| !w.busy());
+        let id = ws.active_tab().unwrap().id;
+        ws.go_page(id, 1);
+        wait(&mut ws, |w| !w.busy());
+
+        // Ctrl+R / F5 arrives before the active cell has lost focus.
+        ws.tab_mut(id).unwrap().grid.editing.get_or_insert_default().text = "22".into();
+        ws.reload(id);
+        assert!(!ws.busy());
+        let tab = ws.tab_mut(id).unwrap();
+        assert!(tab.navigation_blocked);
+        assert_eq!(tab.grid.editing.as_ref().unwrap().text, "22");
+        crate::grid::finish_edit(&mut tab.grid, &mut tab.edits, tab.page.as_ref().unwrap());
+        tab.filter.value = "1".into();
+        ws.reload(id);
+        ws.apply_filter(id);
+        ws.clear_filter(id);
+        ws.sort_by(id, 0);
+        ws.go_page(id, -1);
+        ws.set_page_size(id, 100);
+        assert!(!ws.busy());
+        assert_eq!(ws.page_size, 1);
+        let tab = ws.tab_mut(id).unwrap();
+        assert_eq!(tab.offset, 1);
+        assert_eq!(tab.filter.value, "1");
+        assert!(tab.filter.applied.is_none());
+        assert_eq!(tab.sort, Some(("id".into(), true)));
+        assert_eq!(tab.edits.changed[&(0, 0)], Cell::Text("22".into()));
+
+        // Discard enables refresh. Even a late response must not erase new edits.
+        tab.edits.clear();
+        ws.reload(id);
+        assert!(ws.busy());
+        ws.tab_mut(id).unwrap().edits.deleted.insert(0);
+        wait(&mut ws, |w| !w.busy());
+        let tab = ws.tab_mut(id).unwrap();
+        assert!(tab.edits.deleted.contains(&0));
+        assert_eq!(tab.page.as_ref().unwrap().rows[0][0], Cell::Int(2));
+        tab.edits.clear();
+        ws.go_page(id, -1);
+        wait(&mut ws, |w| !w.busy());
+        let tab = ws.tab(id).unwrap();
+        assert!(!tab.navigation_blocked);
+        assert_eq!(tab.page.as_ref().unwrap().rows[0][0], Cell::Int(1));
     }
 
     #[test]

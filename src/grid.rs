@@ -19,6 +19,7 @@ pub struct GridState {
     scroll_to: Option<usize>,
 }
 
+#[cfg_attr(test, derive(Default))]
 pub struct Editing {
     pub row: usize,
     pub col: usize,

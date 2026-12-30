@@ -473,9 +473,19 @@ pub(crate) fn table_view(
             } else {
                 "Read-only."
             };
-            ui.label(
-                RichText::new(format!("{}{} · {}. {}", kind, place, driver.label(), mode)).size(13.5).color(pal.dim),
-            );
+            tab.navigation_blocked &= tab.has_edits();
+            if tab.navigation_blocked {
+                let action = if tab.grid.editing.is_some() {
+                    "Finish the cell edit with Enter or cancel it with Esc first."
+                } else {
+                    "Commit or discard your changes in Data before continuing."
+                };
+                ui.label(RichText::new(action).size(13.5).color(pal.amber));
+            } else {
+                ui.label(
+                    RichText::new(format!("{}{} · {}. {}", kind, place, driver.label(), mode)).size(13.5).color(pal.dim),
+                );
+            }
             ui.add_space(18.0);
             // View tabs, with actions on the right, over a hairline.
             let row = ui.horizontal(|ui| {
@@ -562,12 +572,14 @@ pub(crate) fn table_view(
             .show_inside(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     if editable {
-                        if soft_button(ui, pal, "+ Row").on_hover_text("Add a new row").clicked() {
-                            acts.push(TableAct::AddRow);
-                        }
-                        if soft_button(ui, pal, "− Row").on_hover_text("Delete the selected row (Delete)").clicked() {
-                            acts.push(TableAct::DeleteRow);
-                        }
+                        ui.add_enabled_ui(!tab.loading, |ui| {
+                            if soft_button(ui, pal, "+ Row").on_hover_text("Add a new row").clicked() {
+                                acts.push(TableAct::AddRow);
+                            }
+                            if soft_button(ui, pal, "− Row").on_hover_text("Delete the selected row (Delete)").clicked() {
+                                acts.push(TableAct::DeleteRow);
+                            }
+                        });
                     } else {
                         ui.label(RichText::new("View · read-only").small().color(pal.faint));
                     }
@@ -667,7 +679,7 @@ pub(crate) fn table_view(
                             rs,
                             grid::GridOpts {
                                 id: egui::Id::new(("grid", id)),
-                                editable,
+                                editable: editable && !tab.loading,
                                 row_offset: 0,
                                 font: settings.data_font,
                                 sort: sort_idx,
@@ -702,13 +714,7 @@ pub(crate) fn table_view(
             TableAct::ClearFilter => ws.clear_filter(id),
             TableAct::Sort(c) => ws.sort_by(id, c),
             TableAct::Page(d) => ws.go_page(id, d),
-            TableAct::PageSize(s) => {
-                ws.page_size = s;
-                if let Some(t) = ws.tabs.iter_mut().find(|t| t.id == id) {
-                    t.offset = 0;
-                }
-                ws.load_page(id);
-            }
+            TableAct::PageSize(s) => ws.set_page_size(id, s),
             TableAct::AddRow => {
                 let tab = &mut ws.tabs[ti];
                 if let Some(p) = &tab.page {
