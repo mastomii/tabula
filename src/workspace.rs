@@ -314,7 +314,9 @@ impl Workspace {
 
     pub fn new_query(&mut self, sql: &str) {
         let id = next_tab_id();
-        let n = self.tabs.iter().filter(|t| t.is_query()).count() + 1;
+        let n = self.tabs.iter().filter(|t| t.is_query())
+            .filter_map(|t| t.title.strip_prefix("Query ")?.parse::<u64>().ok())
+            .max().unwrap_or(0) + 1;
         let mut tab = Tab::new(id, format!("Query {}", n), TabKind::Query);
         tab.sql = sql.to_string();
         let len = tab.sql.chars().count();
@@ -929,6 +931,19 @@ mod flow_tests {
         assert!(ws.tables_loading && ws.tables_error.is_none());
         wait(&mut ws, |w| !w.busy());
         assert!(ws.tables.is_empty() && !ws.tables_loading && ws.tables_error.is_none());
+    }
+
+    #[test]
+    fn query_titles_stay_distinct_after_closing_a_tab() {
+        let mut cfg = ConnConfig::new(1, Driver::Sqlite);
+        cfg.path = ":memory:".into();
+        let mut ws = Workspace::open(cfg, &egui::Context::default(), 100);
+        ws.new_query("");
+        ws.new_query("");
+        ws.close_tab(0);
+        ws.new_query("");
+        assert_eq!(ws.tabs[0].title, "Query 2");
+        assert_eq!(ws.tabs[1].title, "Query 3");
     }
 
     #[test]
