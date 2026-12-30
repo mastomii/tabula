@@ -99,6 +99,10 @@ impl ConnDraft {
         }
         match cfg.apply_url(&self.url) {
             Ok(()) => {
+                if let Some(feature) = engines::unavailable(cfg.driver) {
+                    self.url_result = Some(Err(engines::not_built(cfg.driver, feature)));
+                    return;
+                }
                 self.port = if cfg.port == 0 { String::new() } else { cfg.port.to_string() };
                 self.url_name = Some(cfg.name.clone());
                 self.ssh_port = ssh_port_text(&cfg);
@@ -173,6 +177,25 @@ impl ConnDraft {
     }
 }
 
+#[test]
+fn unavailable_engine_urls_keep_the_draft_intact() {
+    let mut draft = ConnDraft::new(1);
+    draft.url = "redis://localhost:6379".into();
+    draft.import_url();
+    if cfg!(feature = "redis") {
+        assert_eq!(draft.cfg.driver, Driver::Redis);
+        assert!(!draft.picking);
+    } else {
+        assert!(draft.picking);
+        assert_eq!(draft.cfg.driver, Driver::Postgres);
+        assert!(matches!(draft.url_result, Some(Err(_))));
+    }
+    draft.url = "postgres://localhost/db".into();
+    draft.import_url();
+    assert!(!draft.picking);
+    assert_eq!(draft.url_result, Some(Ok(())));
+}
+
 pub(crate) const FORM_W: f32 = 360.0;
 
 /// Step one of a new connection: pick an engine (or paste a URL). Returns false on Cancel.
@@ -201,12 +224,14 @@ pub(crate) fn driver_picker(ui: &mut egui::Ui, pal: &Palette, d: &mut ConnDraft)
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = GAP;
                         for &drv in row {
-                            let (slot, r) = ui.allocate_exact_size(TILE, egui::Sense::click());
+                            let missing = engines::unavailable(drv);
+                            let sense = if missing.is_some() { egui::Sense::hover() } else { egui::Sense::click() };
+                            let (slot, r) = ui.allocate_exact_size(TILE, sense);
                             let current = drv == d.cfg.driver;
                             // Tiles rise in one after another, then lift a little under the pointer.
                             let order = Driver::ALL.iter().position(|x| *x == drv).unwrap_or(0);
                             let enter = motion::stagger(shown, order);
-                            let hot = motion::hover(ui, &r);
+                            let hot = if missing.is_some() { 0.0 } else { motion::hover(ui, &r) };
                             let rect = slot.translate(egui::vec2(0.0, (1.0 - enter) * 10.0 - hot * 2.0));
                             let base = if current { pal.accent } else { pal.border };
                             let fill = motion::mix(pal.control, pal.hover, hot);
@@ -226,6 +251,28 @@ pub(crate) fn driver_picker(ui: &mut egui::Ui, pal: &Palette, d: &mut ConnDraft)
                                 );
                             }
                             tile.painter().rect(rect, 10.0, fill, Stroke::new(1.0_f32, stroke));
+                            if let Some(feature) = missing {
+                                tile.painter().text(
+                                    rect.center_bottom() - egui::vec2(0.0, 3.0),
+                                    egui::Align2::CENTER_BOTTOM,
+                                    "Unavailable",
+                                    egui::FontId::proportional(11.0),
+                                    pal.dim,
+                                );
+                                r.on_hover_text(engines::not_built(drv, feature));
+                                tile.multiply_opacity(0.6);
+                                icons::paint(&tile, pal, drv, egui::Rect::from_center_size(
+                                    rect.center_top() + egui::vec2(0.0, 18.0), egui::vec2(24.0, 24.0),
+                                ));
+                                tile.painter().text(
+                                    rect.center_top() + egui::vec2(0.0, 34.0),
+                                    egui::Align2::CENTER_TOP,
+                                    drv.label(),
+                                    egui::FontId::proportional(12.0),
+                                    pal.text,
+                                );
+                                continue;
+                            }
                             let icon = egui::Rect::from_center_size(
                                 egui::pos2(rect.center().x, rect.top() + 22.0),
                                 egui::vec2(30.0, 30.0),

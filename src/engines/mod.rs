@@ -201,8 +201,19 @@ pub(crate) fn objects_to_rows<'a>(objects: impl IntoIterator<Item = &'a serde_js
     rs
 }
 
+/// Match the optional adapters in connect without opening a connection.
+pub(crate) fn unavailable(driver: Driver) -> Option<&'static str> {
+    match driver {
+        Driver::SqlServer if !cfg!(feature = "sqlserver") => Some("sqlserver"),
+        Driver::DuckDb if !cfg!(feature = "duckdb") => Some("duckdb"),
+        Driver::MongoDb if !cfg!(feature = "mongodb") => Some("mongodb"),
+        Driver::Redis if !cfg!(feature = "redis") => Some("redis"),
+        Driver::Cassandra if !cfg!(feature = "cassandra") => Some("cassandra"),
+        _ => None,
+    }
+}
+
 /// The message for an engine left out of this build by Cargo features.
-#[allow(dead_code)] // used only when an optional engine is left out of the build
 pub(crate) fn not_built(driver: Driver, feature: &str) -> String {
     format!(
         "{} support is not included in this build. Rebuild with `cargo build --release --features {}`.",
