@@ -1013,7 +1013,7 @@ pub(crate) fn query_view(
                             ui.add_space(4.0);
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(numbers).font(font.clone()).color(pal.faint.gamma_multiply(0.8)),
+                                    RichText::new(numbers).font(font.clone()).color(pal.faint),
                                 )
                                 .selectable(false),
                             );

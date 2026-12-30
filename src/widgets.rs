@@ -261,7 +261,7 @@ pub(crate) fn paint_logo(p: &egui::Painter, rect: egui::Rect, pal: &Palette) {
 }
 
 pub(crate) fn accent_button(ui: &mut egui::Ui, pal: &Palette, label: &str) -> egui::Response {
-    let hi = motion::mix(pal.accent, Color32::WHITE, if pal.dark { 0.14 } else { 0.1 });
+    let hi = motion::mix(pal.accent, Color32::WHITE, if pal.dark { 0.14 } else { 0.04 });
     eased_button(ui, RichText::new(label).size(12.5).strong().color(pal.on_accent), pal.accent, hi, Stroke::NONE)
 }
 

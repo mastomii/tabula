@@ -76,7 +76,7 @@ impl Palette {
 
     /// Neutral surfaces; the Tabula brand colours are accents only.
     /// Dark: near-black graphite, Mint #2DD4BF for focus and primary actions.
-    /// Light: soft grey-white (no pure white, no pure black), Teal #0A9C88.
+    /// Light: soft grey-white, with a deeper teal for small text and white button labels.
     /// Ink #0E1B2C is used only as the text colour on Mint.
     /// Green = added/ok, amber = pending, red = delete/error.
     pub fn dark() -> Self {
@@ -91,8 +91,8 @@ impl Palette {
             border: rgb(0x242427),
             border_hi: rgb(0x34343A),
             text: rgb(0xE6E6E8),
-            dim: rgb(0x9C9CA3),
-            faint: rgb(0x68686F),
+            dim: rgb(0xACACB4),
+            faint: rgb(0x93939C),
             accent: rgb(0x2DD4BF),
             on_accent: rgb(0x0E1B2C),
             selection: rgb(0x16302D),
@@ -118,17 +118,17 @@ impl Palette {
             border: rgb(0xDCE0E5),
             border_hi: rgb(0xC9CFD6),
             text: rgb(0x2B323B),
-            dim: rgb(0x606A76),
-            faint: rgb(0x98A1AC),
-            accent: rgb(0x0A9C88),
+            dim: rgb(0x505964),
+            faint: rgb(0x5B6571),
+            accent: rgb(0x007567),
             on_accent: rgb(0xFFFFFF),
             selection: rgb(0xCFEAE5),
             header: rgb(0xF6F7F9),
             row_alt: rgb(0xF6F7F9),
-            green: rgb(0x1E8A5E),
-            amber: rgb(0xA8711A),
-            red: rgb(0xC9483F),
-            teal: rgb(0x0A9C88),
+            green: rgb(0x126839),
+            amber: rgb(0x835512),
+            red: rgb(0xB43932),
+            teal: rgb(0x007567),
             dark: false,
         }
     }
@@ -228,4 +228,35 @@ pub fn semibold(size: f32) -> FontId {
 /// Space Grotesk SemiBold, for the wordmark only.
 pub fn brand(size: f32) -> FontId {
     FontId::new(size, egui::FontFamily::Name("brand".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let linear = |channel: u8| {
+            let c = channel as f32 / 255.0;
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        };
+        let lum = |c: Color32| 0.2126 * linear(c.r()) + 0.7152 * linear(c.g()) + 0.0722 * linear(c.b());
+        let (a, b) = (lum(a), lum(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn small_text_retains_contrast_in_both_themes() {
+        for p in [Palette::light(), Palette::dark()] {
+            for bg in [p.window, p.content, p.control, p.selection, p.elevated] {
+                for fg in [p.faint, p.dim, p.text] {
+                    assert!(contrast(fg, bg) >= 4.5, "{fg:?} on {bg:?}");
+                }
+            }
+            for color in [p.accent, p.red, p.green, p.amber] {
+                assert!(contrast(color, p.content) >= 4.5);
+            }
+            assert!(contrast(p.on_accent, p.accent) >= 4.5);
+            assert!(contrast(p.on_accent, p.red) >= 4.5);
+        }
+    }
 }
