@@ -85,6 +85,7 @@ pub struct Tab {
     pub page: Option<ResultSet>,
     pub total: Option<u64>,
     pub offset: usize,
+    pub page_size: usize,
     pub sort: Option<(String, bool)>,
     pub filter: Filter,
     pub edits: Edits,
@@ -115,6 +116,7 @@ impl Tab {
             page: None,
             total: None,
             offset: 0,
+            page_size: 0,
             sort: None,
             filter: Filter::default(),
             edits: Edits::default(),
@@ -280,6 +282,7 @@ impl Workspace {
             t.name.clone(),
             TabKind::Table { schema: t.schema.clone(), name: t.name.clone(), rel: t.kind },
         );
+        tab.page_size = self.page_size;
         tab.view = view;
         tab.loading = true;
         self.tabs.push(tab);
@@ -335,9 +338,8 @@ impl Workspace {
     }
 
     fn load_page(&mut self, id: u64) {
-        let page_size = self.page_size;
         let Some(tab) = self.tab_mut(id) else { return };
-        let Some(q) = page_query(tab, page_size) else { return };
+        let Some(q) = page_query(tab, tab.page_size) else { return };
         tab.loading = true;
         tab.error = None;
         self.submit(Job::Page(q), Target::Page(id));
@@ -373,10 +375,9 @@ impl Workspace {
     }
 
     pub fn go_page(&mut self, id: u64, delta: i64) {
-        let size = self.page_size as i64;
         let Some(tab) = self.navigation_tab(id) else { return };
         let max = tab.total.map(|t| t as i64).unwrap_or(i64::MAX);
-        let next = (tab.offset as i64 + delta * size).max(0);
+        let next = (tab.offset as i64 + delta * tab.page_size as i64).max(0);
         if next >= max && delta > 0 {
             return;
         }
@@ -387,7 +388,7 @@ impl Workspace {
     pub fn set_page_size(&mut self, id: u64, size: usize) {
         let Some(tab) = self.navigation_tab(id) else { return };
         tab.offset = 0;
-        self.page_size = size;
+        tab.page_size = size;
         self.load_page(id);
     }
 
@@ -825,6 +826,8 @@ mod flow_tests {
         ws.open_table(&table, View::Data);
         wait(&mut ws, |w| !w.busy());
         let id = ws.active_tab().unwrap().id;
+        // Changing the default (or a sibling table) must not skip the second row.
+        ws.page_size = 100;
         ws.go_page(id, 1);
         wait(&mut ws, |w| !w.busy());
 
@@ -844,7 +847,7 @@ mod flow_tests {
         ws.go_page(id, -1);
         ws.set_page_size(id, 100);
         assert!(!ws.busy());
-        assert_eq!(ws.page_size, 1);
+        assert_eq!(ws.tab(id).unwrap().page_size, 1);
         let tab = ws.tab_mut(id).unwrap();
         assert_eq!(tab.offset, 1);
         assert_eq!(tab.filter.value, "1");

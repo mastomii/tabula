@@ -443,7 +443,7 @@ pub(crate) fn table_view(
 ) {
     let ti = ws.active;
     let driver = ws.driver();
-    let page_size = ws.page_size;
+    let page_size = ws.tabs[ti].page_size;
     let tab = &mut ws.tabs[ti];
     let id = tab.id;
     let rel = tab.table().map(|t| t.2).unwrap_or(RelKind::Table);
@@ -722,7 +722,7 @@ pub(crate) fn table_view(
                             grid::GridOpts {
                                 id: egui::Id::new(("grid", id)),
                                 editable: editable && !tab.loading,
-                                row_offset: 0,
+                                row_offset: tab.offset,
                                 font: settings.data_font,
                                 sort: sort_idx,
                                 meta,
