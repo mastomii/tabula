@@ -995,8 +995,11 @@ pub(crate) fn query_view(
                 }
                 let (a, b) = tab.cursor;
                 let label = if a != b { "▶ Run selection" } else { "▶ Run current" };
-                if accent_button(ui, pal, label).on_hover_text(format!("{} · Ctrl+Enter", driver.language())).clicked()
-                {
+                let mut hint = format!("{} · Ctrl+Enter", driver.language());
+                if driver.language() == "SQL" {
+                    hint.push_str("\nComplete table or column · Ctrl+Space");
+                }
+                if accent_button(ui, pal, label).on_hover_text(hint).clicked() {
                     cmds.push(Cmd::Run(id, false));
                 }
                 if soft_button(ui, pal, "Run all").on_hover_text("Ctrl+Shift+Enter").clicked() {
@@ -1016,6 +1019,9 @@ pub(crate) fn query_view(
             });
         });
 
+    let editor_id = egui::Id::new(("sql", id));
+    let completion = if driver.language() == "SQL" { editor::completion_keys(ui.ctx(), editor_id) } else { None };
+    let mut editor_out = None;
     let max_h = (ui.available_height() - 120.0).max(100.0);
     egui::TopBottomPanel::top(egui::Id::new(("q-editor", id)))
         .resizable(true)
@@ -1055,7 +1061,7 @@ pub(crate) fn query_view(
                             );
                             ui.add_space(14.0);
                             let out = egui::TextEdit::multiline(&mut tab.sql)
-                                .id(egui::Id::new(("sql", id)))
+                                .id(editor_id)
                                 .code_editor()
                                 .hint_text(driver.editor_hint())
                                 .desired_width(f32::INFINITY)
@@ -1068,11 +1074,16 @@ pub(crate) fn query_view(
                             if let Some(cr) = out.cursor_range {
                                 tab.cursor = (cr.primary.ccursor.index, cr.secondary.ccursor.index);
                             }
+                            editor_out = Some(out);
                         });
                     });
                 });
         });
 
+    if let (Some(intent), Some(out)) = (completion, editor_out) {
+        editor::complete(ui.ctx(), ws, out, intent);
+    }
+    let tab = &mut ws.tabs[ti];
     egui::CentralPanel::default()
         .frame(egui::Frame::none().inner_margin(egui::Margin { left: PAGE_X, right: PAGE_X, top: 0.0, bottom: 0.0 }))
         .show_inside(ui, |ui| {
