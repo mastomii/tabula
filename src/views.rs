@@ -565,45 +565,54 @@ pub(crate) fn table_view(
         });
     } else {
         // Bottom bar: row actions, pending changes, pagination.
+        let pending = !tab.edits.is_empty();
+        let split = pending && ui.available_width() - PAGE_X * 2.0 < 800.0;
         egui::TopBottomPanel::bottom(egui::Id::new(("tbl-bottom", id)))
-            .exact_height(56.0)
+            .exact_height(if split { 56.0 + CONTROL_H + ui.spacing().item_spacing.y } else { 56.0 })
             .show_separator_line(false)
             .frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(PAGE_X, 10.0)))
             .show_inside(ui, |ui| {
+                let pending_actions = |ui: &mut egui::Ui, acts: &mut Vec<TableAct>| {
+                    let n = tab.edits.count();
+                    let text = format!("{} pending {}", n, if n == 1 { "change" } else { "changes" });
+                    badge(
+                        ui,
+                        &text,
+                        pal.amber,
+                        pal.amber.gamma_multiply(0.10),
+                        Some(pal.amber.gamma_multiply(0.35)),
+                        Some(pal.amber),
+                    );
+                    ui.add_space(4.0);
+                    ui.add_enabled_ui(!tab.loading, |ui| {
+                        if soft_button(ui, pal, "Discard").clicked() {
+                            acts.push(TableAct::Discard);
+                        }
+                        if accent_button(ui, pal, "Commit changes").on_hover_text("Ctrl+S").clicked() {
+                            acts.push(TableAct::Commit);
+                        }
+                    });
+                };
+                if split {
+                    ui.horizontal(|ui| pending_actions(ui, &mut acts));
+                }
                 ui.horizontal_centered(|ui| {
                     if editable {
                         ui.add_enabled_ui(!tab.loading, |ui| {
                             if soft_button(ui, pal, "+ Row").on_hover_text("Add a new row").clicked() {
                                 acts.push(TableAct::AddRow);
                             }
-                            if soft_button(ui, pal, "− Row").on_hover_text("Delete the selected row (Delete)").clicked() {
+                            if soft_button(ui, pal, "− Row").on_hover_text("Delete the selected row (Delete)").clicked()
+                            {
                                 acts.push(TableAct::DeleteRow);
                             }
                         });
                     } else {
                         ui.label(RichText::new("View · read-only").small().color(pal.faint));
                     }
-                    if !tab.edits.is_empty() {
+                    if pending && !split {
                         ui.add_space(8.0);
-                        let n = tab.edits.count();
-                        let text = format!("{} pending {}", n, if n == 1 { "change" } else { "changes" });
-                        badge(
-                            ui,
-                            &text,
-                            pal.amber,
-                            pal.amber.gamma_multiply(0.10),
-                            Some(pal.amber.gamma_multiply(0.35)),
-                            Some(pal.amber),
-                        );
-                        ui.add_space(4.0);
-                        ui.add_enabled_ui(!tab.loading, |ui| {
-                            if soft_button(ui, pal, "Discard").clicked() {
-                                acts.push(TableAct::Discard);
-                            }
-                            if accent_button(ui, pal, "Commit changes").on_hover_text("Ctrl+S").clicked() {
-                                acts.push(TableAct::Commit);
-                            }
-                        });
+                        pending_actions(ui, &mut acts);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let total = tab.total;
@@ -628,8 +637,38 @@ pub(crate) fn table_view(
                             format!("{}–{}", tab.offset + 1, tab.offset + shown)
                         };
                         let of = total.map(|t| format!(" of {}", group_digits(t))).unwrap_or_default();
+                        let range = format!("{}{}", range, of);
+                        let text = RichText::new(&range).size(12.0).color(pal.dim);
+                        // Use the space left after the edit controls and arrows, including long row counts.
+                        let width = ui
+                            .painter()
+                            .layout_no_wrap(range.clone(), egui::FontId::proportional(12.0), pal.dim)
+                            .size()
+                            .x;
+                        if ui.available_width() < width + 320.0 {
+                            ui.menu_button("More", |ui| {
+                                if let Some(p) = &tab.page {
+                                    if ui.button("Export page as CSV").clicked() {
+                                        acts.push(TableAct::Export);
+                                        ui.close_menu();
+                                    }
+                                    ui.label(RichText::new(format!("{:.1} ms", p.elapsed_ms)).small().color(pal.dim));
+                                    ui.separator();
+                                }
+                                for size in PAGE_SIZES {
+                                    if ui.selectable_label(size == page_size, format!("{} / page", size)).clicked() {
+                                        if size != page_size {
+                                            acts.push(TableAct::PageSize(size));
+                                        }
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                            ui.add(egui::Label::new(text).truncate()).on_hover_text(range);
+                            return;
+                        }
                         ui.add_space(2.0);
-                        ui.label(RichText::new(format!("{}{}", range, of)).size(12.0).color(pal.dim));
+                        ui.label(text);
                         ui.add_space(2.0);
                         let mut ps = page_size;
                         hand(
@@ -650,7 +689,8 @@ pub(crate) fn table_view(
                             if soft_button(ui, pal, "Export CSV").on_hover_text("Export this page as CSV").clicked() {
                                 acts.push(TableAct::Export);
                             }
-                            ui.label(RichText::new(format!("{:.1} ms", p.elapsed_ms)).size(12.0).color(pal.faint));
+                            let duration = RichText::new(format!("{:.1} ms", p.elapsed_ms)).size(12.0).color(pal.faint);
+                            ui.add(egui::Label::new(duration).truncate());
                         }
                     });
                 });
