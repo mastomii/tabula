@@ -436,6 +436,57 @@ pub(crate) fn url_import(ui: &mut egui::Ui, pal: &Palette, d: &mut ConnDraft, ex
     ui.label(RichText::new(text).size(12.0).color(color));
 }
 
+/// Never carry a page, its keys or pending SQL across database sessions.
+fn update_connection(ws: &mut Workspace, cfg: &ConnConfig, ctx: &egui::Context) -> Result<(), String> {
+    let metadata_only = ConnConfig {
+        name: cfg.name.clone(),
+        tag: cfg.tag.clone(),
+        safe_mode: cfg.safe_mode,
+        ..ws.cfg.clone()
+    };
+    if metadata_only == *cfg {
+        ws.cfg = metadata_only;
+        return Ok(());
+    }
+    for tab in &ws.tabs {
+        if tab.running || tab.loading {
+            return Err(format!("Wait for {} to finish before changing the connection.", tab.title));
+        }
+        if !tab.edits.is_empty() || tab.grid.editing.is_some() {
+            return Err(format!("Commit or discard the changes in {} first.", tab.title));
+        }
+        if !tab.sql.trim().is_empty() {
+            return Err(format!("Copy your SQL and close {} before changing the connection.", tab.title));
+        }
+    }
+    *ws = Workspace::open(cfg.clone(), ctx, ws.page_size);
+    Ok(())
+}
+
+#[test]
+fn changing_database_requires_clean_tabs_and_starts_a_fresh_workspace() {
+    let ctx = egui::Context::default();
+    let mut cfg = ConnConfig::new(1, Driver::Sqlite);
+    cfg.path = ":memory:".into();
+    let mut ws = Workspace::open(cfg.clone(), &ctx, 300);
+    ws.new_query("SELECT 1");
+    cfg.name = "Renamed".into();
+    update_connection(&mut ws, &cfg, &ctx).unwrap();
+    assert_eq!(ws.tabs[0].sql, "SELECT 1");
+
+    cfg.path = "file:second?mode=memory".into();
+    assert!(update_connection(&mut ws, &cfg, &ctx).is_err());
+    ws.tabs[0].sql.clear();
+    ws.tabs[0].edits.deleted.insert(0);
+    assert!(update_connection(&mut ws, &cfg, &ctx).is_err());
+    assert_eq!(ws.cfg.path, ":memory:");
+    assert!(ws.tabs[0].edits.deleted.contains(&0));
+    ws.tabs[0].edits.clear();
+    update_connection(&mut ws, &cfg, &ctx).unwrap();
+    assert_eq!(ws.cfg, cfg);
+    assert!(ws.tabs.is_empty());
+}
+
 impl App {
     pub(crate) fn dialogs(&mut self, ctx: &egui::Context, pal: &Palette) {
         let Some(mut dialog) = self.dialog.take() else { return };
@@ -770,16 +821,14 @@ impl App {
             match d.finish() {
                 Ok(cfg) => {
                     let id = cfg.id;
-                    if let Some(existing) = self.saved.connections.iter_mut().find(|c| c.id == id) {
-                        let changed = *existing != cfg;
-                        *existing = cfg.clone();
-                        if changed {
-                            // Reopen with the new settings.
-                            if let Some(i) = self.ws_index(id) {
-                                self.workspaces[i].cfg = cfg;
-                                self.workspaces[i].reconnect(ctx);
-                            }
+                    if let Some(i) = self.ws_index(id) {
+                        if let Err(e) = update_connection(&mut self.workspaces[i], &cfg, ctx) {
+                            d.error = Some(e);
+                            return true;
                         }
+                    }
+                    if let Some(existing) = self.saved.connections.iter_mut().find(|c| c.id == id) {
+                        *existing = cfg;
                     } else {
                         self.saved.connections.push(cfg);
                     }
