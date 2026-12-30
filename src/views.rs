@@ -1072,17 +1072,22 @@ pub(crate) fn query_view(
                 if soft_button(ui, pal, "Run all").on_hover_text("Ctrl+Shift+Enter").clicked() {
                     cmds.push(Cmd::Run(id, true));
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if let Some(rs) = tab.results.get(tab.shown) {
-                        let label = if rs.more.is_some() { "Export partial CSV" } else { "Export CSV" };
+                if let Some(rs) = tab.results.get(tab.shown) {
+                    let label = if rs.more.is_some() { "Export partial CSV" } else { "Export CSV" };
+                    let font = egui::FontId::proportional(action_size(ui));
+                    let width = ui.painter().layout_no_wrap(label.into(), font, pal.text).size().x;
+                    if ui.available_size_before_wrap().x < width + ui.spacing().button_padding.x * 2.0 {
+                        ui.end_row();
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if soft_button(ui, pal, label).clicked() {
                             cmds.push(Cmd::Export(
                                 rs.clone(),
                                 format!("{}-result", tab.title.replace(' ', "-").to_lowercase()),
                             ));
                         }
-                    }
-                });
+                    });
+                }
             });
         });
 

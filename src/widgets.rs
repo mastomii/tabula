@@ -269,15 +269,20 @@ pub(crate) fn paint_logo(p: &egui::Painter, rect: egui::Rect, pal: &Palette) {
     }
 }
 
+pub(crate) fn action_size(ui: &egui::Ui) -> f32 {
+    // Scale dense toolbar actions more gently than body text within the 30-point control height.
+    12.5 + (egui::TextStyle::Button.resolve(ui.style()).size - 13.0) * 0.4
+}
+
 pub(crate) fn accent_button(ui: &mut egui::Ui, pal: &Palette, label: &str) -> egui::Response {
     let hi = motion::mix(pal.accent, Color32::WHITE, if pal.dark { 0.14 } else { 0.04 });
-    eased_button(ui, RichText::new(label).size(12.5).strong().color(pal.on_accent), pal.accent, hi, Stroke::NONE)
+    eased_button(ui, RichText::new(label).strong().color(pal.on_accent), pal.accent, hi, Stroke::NONE)
 }
 
 pub(crate) fn soft_button(ui: &mut egui::Ui, pal: &Palette, label: &str) -> egui::Response {
     eased_button(
         ui,
-        RichText::new(label).size(12.5).color(pal.text),
+        RichText::new(label).color(pal.text),
         pal.control,
         pal.hover,
         Stroke::new(1.0_f32, pal.border),
@@ -287,6 +292,7 @@ pub(crate) fn soft_button(ui: &mut egui::Ui, pal: &Palette, label: &str) -> egui
 /// A text button whose fill eases to `hot` under the pointer and dips while pressed. The hover
 /// state is read from the previous frame (the response only exists after the button is added).
 fn eased_button(ui: &mut egui::Ui, text: RichText, fill: Color32, hot: Color32, stroke: Stroke) -> egui::Response {
+    let text = text.size(action_size(ui));
     let id = ui.next_auto_id().with("eased-button");
     let (was_hot, was_down) = ui.ctx().data(|d| d.get_temp::<(bool, bool)>(id)).unwrap_or_default();
     let t = motion::ease_out(ui.ctx().animate_bool_with_time(id, was_hot && ui.is_enabled(), motion::FAST));
@@ -501,7 +507,7 @@ pub(crate) fn hand(r: egui::Response) -> egui::Response {
 /// A destructive action: white on red.
 pub(crate) fn danger_button(ui: &mut egui::Ui, pal: &Palette, label: &str) -> egui::Response {
     let hi = motion::mix(pal.red, Color32::WHITE, 0.12);
-    eased_button(ui, RichText::new(label).size(12.5).strong().color(Color32::WHITE), pal.red, hi, Stroke::NONE)
+    eased_button(ui, RichText::new(label).strong().color(Color32::WHITE), pal.red, hi, Stroke::NONE)
 }
 
 /// One entry in a vertical section list (the settings window's left column).
