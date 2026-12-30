@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use super::{sql_transaction, table_refs, Engine};
+use super::{table_refs, Engine};
 use crate::db::Cell;
 use crate::driver::{ColumnInfo, ConnConfig, Driver, ResultSet, TableInfo, TableRef};
 
@@ -107,7 +107,16 @@ impl Engine for Sqlite {
     }
 
     fn apply(&mut self, statements: &[String]) -> Result<u64, String> {
-        sql_transaction(self, "BEGIN", statements)
+        // Grid statements target exactly one row. Roll back stale keys along with earlier edits.
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        for sql in statements {
+            let count = tx.execute(sql, []).map_err(|e| format!("{e}\n\nStatement: {sql}"))?;
+            if count != 1 {
+                return Err(format!("Expected to change one row, changed {count}. All edits rolled back.\n\n{sql}"));
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(statements.len() as u64)
     }
 }
 
@@ -142,5 +151,16 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0], [Cell::Blob(b"ab".to_vec()), Cell::Text("updated".into())]);
         assert_eq!(rows[1], page.rows[1]);
+    }
+
+    #[test]
+    fn stale_grid_keys_roll_back_the_entire_commit() {
+        let mut db = database();
+        for stale in ["DELETE FROM items WHERE k = 9", "UPDATE items SET v = 'x' WHERE k = 9"] {
+            let sql = ["DELETE FROM items WHERE k = 'ab'".into(), stale.into()];
+            assert!(db.apply(&sql).unwrap_err().contains("changed 0"));
+            assert_eq!(db.run("SELECT count(*) FROM items").unwrap().rows[0][0], Cell::Int(3));
+        }
+        assert_eq!(db.run("DELETE FROM items WHERE k = 9").unwrap().affected, Some(0));
     }
 }
