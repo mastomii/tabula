@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use super::{blob_text, sql_transaction, table_refs, Engine};
+use super::{sql_transaction, table_refs, Engine};
 use crate::db::Cell;
 use crate::driver::{ColumnInfo, ConnConfig, Driver, ResultSet, TableInfo, TableRef};
 
@@ -46,7 +46,7 @@ impl Engine for Sqlite {
                     ValueRef::Integer(n) => Cell::Int(n),
                     ValueRef::Real(f) => Cell::Real(f),
                     ValueRef::Text(t) => Cell::Text(String::from_utf8_lossy(t).into_owned()),
-                    ValueRef::Blob(b) => Cell::Text(blob_text(b)),
+                    ValueRef::Blob(b) => Cell::Blob(b.to_vec()),
                 });
             }
             rs.rows.push(out);
@@ -108,5 +108,39 @@ impl Engine for Sqlite {
 
     fn apply(&mut self, statements: &[String]) -> Result<u64, String> {
         sql_transaction(self, "BEGIN", statements)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::grid::{to_csv, Edits};
+    use crate::workspace::build_commit;
+
+    fn database() -> Sqlite {
+        let mut db = Sqlite { conn: rusqlite::Connection::open_in_memory().unwrap(), driver: Driver::Sqlite };
+        db.run("CREATE TABLE items (k BLOB PRIMARY KEY, v TEXT)").unwrap();
+        db.run("INSERT INTO items VALUES (X'6162', 'binary'), ('ab', 'text'), (zeroblob(40), 'long')").unwrap();
+        db
+    }
+
+    #[test]
+    fn blob_keys_keep_type_and_all_bytes_in_grid_commits_and_csv() {
+        let mut db = database();
+        let page = db.run("SELECT * FROM items ORDER BY rowid").unwrap();
+        assert_eq!(page.rows[0][0], Cell::Blob(b"ab".to_vec()));
+        assert_eq!(page.rows[1][0], Cell::Text("ab".into()));
+        assert!(page.rows[2][0].display().contains('…'));
+        assert!(to_csv(&page).contains(&format!("X'{}'", "00".repeat(40))));
+
+        let mut edits = Edits::default();
+        edits.changed.insert((0, 1), Cell::Text("updated".into()));
+        edits.deleted.insert(2);
+        let sql = build_commit(db.driver, "main", "items", &page, &["k".into()], &edits).unwrap();
+        assert_eq!(db.apply(&sql).unwrap(), 2);
+        let rows = db.run("SELECT * FROM items ORDER BY rowid").unwrap().rows;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], [Cell::Blob(b"ab".to_vec()), Cell::Text("updated".into())]);
+        assert_eq!(rows[1], page.rows[1]);
     }
 }

@@ -352,7 +352,7 @@ pub fn show(
                                 if v.is_null() {
                                     String::new()
                                 } else {
-                                    v.display()
+                                    v.display_exact()
                                 }
                             });
                             if ui.button("Copy value").clicked() {
@@ -363,7 +363,7 @@ pub fn show(
                                 let line: Vec<String> = (0..ncol)
                                     .map(|k| {
                                         cell_at(rs, edits.as_deref(), r, k)
-                                            .map(|v| if v.is_null() { String::new() } else { v.display() })
+                                            .map(|v| if v.is_null() { String::new() } else { v.display_exact() })
                                             .unwrap_or_default()
                                     })
                                     .collect();
@@ -473,6 +473,7 @@ pub fn delete_selected(state: &mut GridState, edits: &mut Edits, rs: &ResultSet)
 fn start_edit(state: &mut GridState, edits: &Option<&mut Edits>, rs: &ResultSet, r: usize, c: usize) {
     let text = match cell_at(rs, edits.as_deref(), r, c) {
         Some(Cell::Null) | None => String::new(),
+        Some(Cell::Blob(_)) => return,
         Some(v) => v.display_exact(),
     };
     state.sel = Some((r, c));

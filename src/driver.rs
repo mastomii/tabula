@@ -427,6 +427,7 @@ impl Driver {
             Cell::Int(v) => v.to_string(),
             Cell::Real(v) => v.to_string(),
             Cell::Text(s) => self.quote_str(s),
+            Cell::Blob(_) => cell.display_exact(),
         }
     }
 

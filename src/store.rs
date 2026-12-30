@@ -600,6 +600,7 @@ pub fn build_sample(path: &std::path::Path) -> Result<(), String> {
                             Cell::Text(s) if s == "true" => rusqlite::types::Value::Integer(1),
                             Cell::Text(s) if s == "false" => rusqlite::types::Value::Integer(0),
                             Cell::Text(s) => rusqlite::types::Value::Text(s.clone()),
+                            Cell::Blob(bytes) => rusqlite::types::Value::Blob(bytes.clone()),
                         })
                         .collect();
                     stmt.execute(rusqlite::params_from_iter(values)).map_err(|e| e.to_string())?;

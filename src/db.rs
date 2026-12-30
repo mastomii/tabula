@@ -7,6 +7,7 @@ pub enum Cell {
     Int(i64),
     Real(f64),
     Text(String),
+    Blob(Vec<u8>),
 }
 
 impl Cell {
@@ -17,12 +18,16 @@ impl Cell {
             // Full precision: a database client must not round what it shows or copies.
             Cell::Real(v) => v.to_string(),
             Cell::Text(s) => s.clone(),
+            Cell::Blob(bytes) => blob_literal(bytes, 32),
         }
     }
 
-    /// The value exactly as it should be edited or copied (same as `display`; NULL aside).
+    /// Copy and export the complete value, including bytes omitted from a grid preview.
     pub fn display_exact(&self) -> String {
-        self.display()
+        match self {
+            Cell::Blob(bytes) => blob_literal(bytes, bytes.len()),
+            _ => self.display(),
+        }
     }
 
     pub fn is_null(&self) -> bool {
@@ -32,6 +37,20 @@ impl Cell {
     pub fn is_number(&self) -> bool {
         matches!(self, Cell::Int(_) | Cell::Real(_))
     }
+}
+
+fn blob_literal(bytes: &[u8], limit: usize) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len().min(limit) * 2 + 3);
+    out.push_str("X'");
+    for byte in bytes.iter().take(limit) {
+        write!(out, "{byte:02X}").unwrap();
+    }
+    if bytes.len() > limit {
+        out.push('…');
+    }
+    out.push('\'');
+    out
 }
 
 #[derive(Clone, Debug)]
