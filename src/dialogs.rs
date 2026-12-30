@@ -518,6 +518,7 @@ impl App {
             keep = false;
         }
         match &mut dialog {
+            Dialog::Inspect(row) => keep &= row.show(ctx, pal),
             Dialog::Recovered(drafts) => keep = self.review_drafts(ctx, pal, drafts),
             Dialog::Connection(d) => keep &= self.connection_dialog(ctx, pal, d),
             // Escape never closes a recovery key that has not been confirmed as saved.

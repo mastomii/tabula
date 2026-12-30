@@ -805,6 +805,7 @@ pub(crate) fn table_view(
                         for e in events {
                             match e {
                                 grid::GridEvent::Sort(c, extend) => acts.push(TableAct::Sort(c, extend)),
+                                grid::GridEvent::Inspect(r) => cmds.push(Cmd::Inspect(r)),
                                 grid::GridEvent::Status(s) => cmds.push(Cmd::Status(s)),
                             }
                         }
@@ -1167,6 +1168,7 @@ pub(crate) fn query_view(
                             sort_rows(&mut std::sync::Arc::make_mut(rs).rows, c, asc);
                         }
                         grid::GridEvent::Status(s) => cmds.push(Cmd::Status(s)),
+                        grid::GridEvent::Inspect(r) => cmds.push(Cmd::Inspect(r)),
                     }
                 }
             }

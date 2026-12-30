@@ -355,6 +355,9 @@ impl App {
             bottom: GUTTER,
         });
         let shown = egui::CentralPanel::default().frame(card).show(ctx, |ui| {
+            if matches!(self.dialog, Some(Dialog::Inspect(_))) {
+                ui.disable();
+            }
             let Some(ws) = self.current.and_then(|i| self.workspaces.get_mut(i)) else {
                 crumb_bar(ui, pal, &["Home"], settings.sidebar_hidden, cmds);
                 ui.multiply_opacity(motion::appear(ui.ctx(), egui::Id::new("page"), 0, motion::SLOW));

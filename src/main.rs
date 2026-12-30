@@ -10,6 +10,7 @@ mod engines;
 mod export;
 mod grid;
 mod icons;
+mod inspector;
 mod layout;
 mod lock;
 mod motion;
@@ -145,6 +146,7 @@ struct Confirm {
 }
 
 enum Dialog {
+    Inspect(inspector::Row),
     Recovered(Vec<drafts::Draft>),
     Connection(ConnDraft),
     Settings(SettingsUi),
@@ -171,6 +173,7 @@ enum FinderItem {
 
 /// Things a view asks the app to do once drawing is finished.
 enum Cmd {
+    Inspect(usize),
     Status(String),
     Commit(u64),
     Run(u64, bool),
@@ -470,6 +473,11 @@ impl App {
     fn run_cmds(&mut self, ctx: &egui::Context, cmds: Vec<Cmd>) {
         for cmd in cmds {
             match cmd {
+                Cmd::Inspect(r) => {
+                    if let Some(row) = self.ws().and_then(|ws| inspector::Row::capture(ws.active_tab()?, ws.driver(), r)) {
+                        self.dialog = Some(Dialog::Inspect(row));
+                    }
+                }
                 Cmd::Status(s) => self.status = s,
                 Cmd::Commit(t) => self.request_commit(t),
                 Cmd::Run(t, all) => self.request_run(t, all),
@@ -681,6 +689,7 @@ impl App {
                             let section = Section::named(s.split_once(':').map(|(_, n)| n).unwrap_or(""));
                             self.dialog = Some(Dialog::Settings(SettingsUi::at(section)));
                         }
+                        Some("inspect") => self.run_cmds(ctx, vec![Cmd::Inspect(0)]),
                         Some("finder") => {
                             self.finder = Some(Finder { query: "ord".into(), sel: 0, focus: true });
                         }

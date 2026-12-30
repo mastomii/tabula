@@ -60,6 +60,7 @@ pub struct GridOpts<'a> {
 }
 
 pub enum GridEvent {
+    Inspect(usize),
     Sort(usize, bool),
     Status(String),
 }
@@ -362,15 +363,16 @@ pub fn show(
                         }
                         resp.context_menu(|ui| {
                             ui.set_min_width(170.0);
-                            let text = cell_at(rs, edits.as_deref(), r, c).map(|v| {
-                                if v.is_null() {
-                                    String::new()
-                                } else {
-                                    v.display_exact()
-                                }
-                            });
+                            if ui.button("Inspect row    Space").clicked() {
+                                events.push(GridEvent::Inspect(r));
+                                ui.close_menu();
+                            }
                             if ui.button("Copy value").clicked() {
-                                acts.push(Act::Copy(text.clone().unwrap_or_default()));
+                                let text = cell_at(rs, edits.as_deref(), r, c)
+                                    .filter(|v| !v.is_null())
+                                    .map(Cell::display_exact)
+                                    .unwrap_or_default();
+                                acts.push(Act::Copy(text));
                                 ui.close_menu();
                             }
                             if ui.button("Copy row (tab-separated)").clicked() {
@@ -535,10 +537,14 @@ fn keyboard(
     events: &mut Vec<GridEvent>,
 ) {
     // Only when nothing else (a text field) has keyboard focus.
-    if state.editing.is_some() || ui.ctx().memory(|m| m.focused().is_some()) {
+    if !ui.is_enabled() || state.editing.is_some() || ui.ctx().memory(|m| m.focused().is_some() || m.any_popup_open()) {
         return;
     }
     let Some((r, c)) = state.sel else { return };
+    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space)) {
+        events.push(GridEvent::Inspect(r));
+        return;
+    }
     let (up, down, left, right, enter, del, copy, tab) = ui.input(|i| {
         (
             i.key_pressed(egui::Key::ArrowUp),
@@ -591,7 +597,7 @@ fn keyboard(
 
 /// The value a cell shows: a pending edit, else the loaded value; `None` for a new row's
 /// column left at its default.
-fn cell_at<'a>(rs: &'a ResultSet, edits: Option<&'a Edits>, r: usize, c: usize) -> Option<&'a Cell> {
+pub(crate) fn cell_at<'a>(rs: &'a ResultSet, edits: Option<&'a Edits>, r: usize, c: usize) -> Option<&'a Cell> {
     let base = rs.rows.len();
     if r < base {
         edits.and_then(|e| e.changed.get(&(r, c))).or_else(|| rs.rows[r].get(c))
